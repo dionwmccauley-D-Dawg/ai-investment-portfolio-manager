@@ -14,8 +14,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v1.88", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v1.88")
+st.set_page_config(page_title="AI Portfolio Manager v1.89", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v1.89")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -1180,6 +1180,16 @@ with tab5:
     p3.metric("Paper NAV", f"${paper_nav:,.0f}")
     p4.metric("Unrealized P&L", f"${paper_unreal:+,.0f}" if np.isfinite(paper_unreal) else "n/a")
     p5.metric("Realized P&L", f"${paper_realized:+,.0f}" if np.isfinite(paper_realized) else "n/a")
+    unreal_txt = "{:+,.0f} dollars".format(paper_unreal) if np.isfinite(paper_unreal) else "n/a"
+    top_txt = "no names yet"
+    if (not pos_df.empty) and ("Paper %" in pos_df.columns) and pos_df["Paper %"].notna().any():
+        top_row = pos_df.loc[pos_df["Paper %"].idxmax()]
+        top_txt = "{} at {:.1f} percent of paper NAV".format(top_row["Ticker"], float(top_row["Paper %"]))
+    st.info(
+        "Daily snapshot: paper cash {:,.0f} dollars. Unrealized {}. Largest name {}. Simulation only.".format(
+            show_cash, unreal_txt, top_txt
+        )
+    )
     if pos_df.empty:
         st.caption("No seed lots.")
     else:
@@ -1256,4 +1266,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v1.88 • Seed lots locked • simulation only")
+st.caption("v1.89 • Daily snapshot • simulation only")
