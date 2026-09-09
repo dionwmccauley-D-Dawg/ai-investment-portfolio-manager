@@ -1,268 +1,1163 @@
 import streamlit as st
-import yfinance as yf
 import pandas as pd
-import matplotlib.pyplot as plt
 import numpy as np
+import json
+import yfinance as yf
+from pypfopt import EfficientFrontier, risk_models, expected_returns, objective_functions
+from pypfopt.discrete_allocation import DiscreteAllocation, get_latest_prices
 from datetime import datetime, timedelta
-from statsmodels.tsa.arima.model import ARIMA
-from scipy.optimize import minimize
+from pathlib import Path
+import plotly.graph_objects as go
 import warnings
+import joblib
+import time
 
 warnings.filterwarnings("ignore")
 
-st.title("AI Investment Portfolio Manager")
+st.set_page_config(page_title="AI Portfolio Manager v1.86", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v1.86")
+st.markdown("""
+**Educational simulation only — not financial advice.**  
+This app does **not** place trades. Past performance does not guarantee future results.  
+Consult a licensed advisor before investing.
+""")
 
-st.sidebar.header("User Inputs")
-initial_capital = st.sidebar.number_input("Initial Capital ($)", min_value=1000.0, value=10000.0, step=1000.0)
-risk_level = st.sidebar.selectbox("Risk Level", ["Low", "Medium", "High"])
-esg_preference = st.sidebar.checkbox("Prefer ESG Investments")
-rebalance_mode = st.sidebar.selectbox("Rebalance Mode", ["None (Buy & Hold)", "Time-based", "Threshold-based", "Hybrid"])
-rebalance_freq = st.sidebar.selectbox("Rebalance Frequency (Time-based/Hybrid)", ["Monthly", "Quarterly", "Annually"], index=1)
-rebalance_threshold = st.sidebar.slider("Rebalance Threshold (%) (Threshold-based/Hybrid)", 1, 15, 5)
-run_backtest = st.sidebar.checkbox("Run Backtest (5 years)", value=False)
+if "prices" not in st.session_state:
+    st.session_state.prices = None
+    st.session_state.benchmark = None
+    st.session_state.last_tickers = None
+    st.session_state.last_backtest_years = None
+    st.session_state.last_force_demo = None
+    st.session_state.data_source = "None"
+    st.session_state.load_message = ""
+    st.session_state.status_shown = False
+    st.session_state.benchmark_source = "None"
+    st.session_state.dropped_tickers = []
+if "force_demo" not in st.session_state:
+    st.session_state.force_demo = False
+if "use_override" not in st.session_state:
+    st.session_state.use_override = False
+if "paper_ledger" not in st.session_state:
+    st.session_state.paper_ledger = []
+if "paper_ticket_seq" not in st.session_state:
+    st.session_state.paper_ticket_seq = 1
+if "paper_cash" not in st.session_state:
+    st.session_state.paper_cash = None
+if "paper_seed_cost" not in st.session_state:
+    st.session_state.paper_seed_cost = {}
+if "paper_cost_fp" not in st.session_state:
+    st.session_state.paper_cost_fp = None
+if "paper_state_loaded" not in st.session_state:
+    st.session_state.paper_state_loaded = False
 
-if esg_preference:
-    tickers = ['ESGU', 'SUSL', 'BND', 'QQQ']
-    esg_note = "Using ESG-focused ETFs: ESGU (Broad US ESG), SUSL (US Large Cap ESG), BND (Bonds), QQQ (Tech/Growth)."
-else:
-    tickers = ['SPY', 'VTI', 'BND', 'QQQ']
-    esg_note = ""
 
-benchmark_ticker = 'SPY'
-risk_free_rate = 0.02
+PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
 
-def get_max_vol(risk_level):
-    return {"Low": 0.10, "Medium": 0.15, "High": 0.20}[risk_level]
 
-def forecast_expected_return(price_series, forecast_days=30):
+def _json_num(v):
+    if v is None:
+        return None
     try:
-        returns = price_series.pct_change().dropna()
-        if len(returns) < 60:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if not np.isfinite(x) else x
+
+
+def paper_state_blob():
+    ledger = []
+    for row in st.session_state.get("paper_ledger") or []:
+        item = dict(row)
+        item["Fill px"] = _json_num(item.get("Fill px"))
+        item["Notional $"] = _json_num(item.get("Notional $"))
+        item["Shares"] = int(item.get("Shares") or 0)
+        ledger.append(item)
+    cost = {}
+    for k, v in (st.session_state.get("paper_seed_cost") or {}).items():
+        n = _json_num(v)
+        if n is not None:
+            cost[str(k)] = n
+    return {
+        "version": 1,
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "paper_ledger": ledger,
+        "paper_ticket_seq": int(st.session_state.get("paper_ticket_seq") or 1),
+        "paper_seed_cost": cost,
+        "paper_cost_fp": st.session_state.get("paper_cost_fp"),
+    }
+
+
+def save_paper_state():
+    try:
+        PAPER_STATE_PATH.write_text(json.dumps(paper_state_blob(), default=list), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def parse_paper_state(raw):
+    if isinstance(raw, (bytes, bytearray)):
+        data = json.loads(raw.decode("utf-8"))
+    elif isinstance(raw, str):
+        data = json.loads(raw)
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ledger = []
+    for row in data.get("paper_ledger") or []:
+        if not isinstance(row, dict):
+            continue
+        px = _json_num(row.get("Fill px"))
+        ledger.append({
+            "ID": str(row.get("ID") or ""),
+            "Time": str(row.get("Time") or ""),
+            "Side": str(row.get("Side") or ""),
+            "Ticker": str(row.get("Ticker") or ""),
+            "Shares": int(row.get("Shares") or 0),
+            "Notional $": _json_num(row.get("Notional $")) or 0.0,
+            "Fill px": np.nan if px is None else px,
+            "Status": str(row.get("Status") or "RECORDED — paper"),
+        })
+    cost = {}
+    for k, v in (data.get("paper_seed_cost") or {}).items():
+        n = _json_num(v)
+        if n is not None:
+            cost[str(k)] = n
+    fp = data.get("paper_cost_fp")
+    if isinstance(fp, list):
+        fp = tuple(tuple(x) if isinstance(x, list) else x for x in fp)
+    seq = int(data.get("paper_ticket_seq") or 1)
+    return ledger, max(seq, 1), cost, fp
+
+
+def apply_paper_state(parsed):
+    if not parsed:
+        return False
+    ledger, seq, cost, fp = parsed
+    st.session_state.paper_ledger = ledger
+    st.session_state.paper_ticket_seq = seq
+    if cost:
+        st.session_state.paper_seed_cost = cost
+    if fp is not None:
+        st.session_state.paper_cost_fp = fp
+    return True
+
+
+def load_paper_state_from_disk():
+    try:
+        if not PAPER_STATE_PATH.exists():
+            return None
+        return parse_paper_state(PAPER_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+VOL_TARGETS = {"Low": 0.10, "Medium": 0.15, "High": 0.25}
+L2_GAMMA = 0.5
+BND_BOUNDS = {"Low": (0.40, 0.80), "Medium": (0.15, 0.40), "High": (0.00, 0.15)}
+OTHER_BOUNDS = {"Low": (0.00, 0.30), "Medium": (0.00, 0.40), "High": (0.00, 0.55)}
+CONC_WARN = 0.35
+
+if not st.session_state.paper_state_loaded:
+    parsed = load_paper_state_from_disk()
+    if parsed and parsed[0]:
+        apply_paper_state(parsed)
+    st.session_state.paper_state_loaded = True
+
+with st.sidebar:
+    st.header("Portfolio Setup")
+    initial_capital = st.number_input("Initial Capital ($)", min_value=1000, value=50000, step=1000)
+    risk_level = st.select_slider("Risk Tolerance", ["Low", "Medium", "High"], "Medium")
+    esg_toggle = st.checkbox("ESG Focus (exclude non-sustainable)", False)
+    force_demo = st.checkbox("Force Demo Mode", value=st.session_state.force_demo, key="force_demo_cb")
+    st.session_state.force_demo = force_demo
+    tickers_input = st.text_input("Tickers (comma-separated)", "AAPL,MSFT,JPM,V,KO,BND")
+    tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+    backtest_years = st.slider("Backtest Years", 1, 10, 3)
+    trans_cost_pct = st.slider("Transaction Cost (%)", 0.0, 0.5, 0.20) / 100
+    rebalance_mode = st.selectbox("Rebalance Mode", ["Quarterly", "Threshold", "Hybrid"], index=2)
+    threshold_pct = st.slider("Threshold Deviation (%)", 1, 20, 5) / 100 if rebalance_mode != "Quarterly" else 0.05
+    dd_alert_pct = st.slider("Drawdown alert (%)", 5, 25, 8)
+    stop_loss_pct = st.slider("Paper stop-loss (%)", 8, 30, 15)
+    st.markdown("---")
+    if st.button("🔄 Refresh / Clear Cache", use_container_width=True):
+        st.session_state.prices = None
+        st.session_state.benchmark = None
+        st.session_state.data_source = "None"
+        st.session_state.last_force_demo = None
+        st.session_state.load_message = ""
+        st.session_state.status_shown = False
+        st.session_state.dropped_tickers = []
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("Low: 40–80% BND. High: BND cap 15%.")
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "Build Portfolio", "Backtest", "Sensitivity Analysis", "Live Insights", "Monitoring & Safeguards"
+])
+
+def risk_bounds(ticker_list, risk):
+    if "BND" not in ticker_list:
+        return (0.0, 1.0)
+    lo_b, hi_b = BND_BOUNDS[risk]
+    lo_o, hi_o = OTHER_BOUNDS[risk]
+    return {t: ((lo_b, hi_b) if t == "BND" else (lo_o, hi_o)) for t in ticker_list}
+
+def portfolio_vol(weight_map, cov):
+    cols = list(cov.columns)
+    w = pd.Series(weight_map).reindex(cols).fillna(0.0).astype(float)
+    if w.sum() <= 0:
+        return np.nan
+    w = w / w.sum()
+    try:
+        mat = cov.loc[cols, cols].values
+        vol = float(np.sqrt(max(float(w.values @ mat @ w.values), 0.0)))
+        if not np.isfinite(vol) or vol > 1.5:
             return np.nan
-        model = ARIMA(returns[-252:], order=(5,1,0))
-        model_fit = model.fit()
-        forecast = model_fit.forecast(steps=forecast_days)
-        mean_daily = forecast.mean()
-        annualized = (1 + mean_daily) ** 252 - 1
-        return annualized
+        return vol
     except Exception:
         return np.nan
 
-def neg_sharpe(weights, exp_returns, cov_matrix):
-    port_ret = np.dot(weights, exp_returns)
-    port_vol = np.sqrt(np.dot(weights.T, np.dot(cov_matrix, weights)))
-    return - (port_ret - risk_free_rate) / port_vol
+def get_demo_prices(tickers_list, years=3):
+    periods = years * 252
+    dates = pd.date_range(end=datetime.today(), periods=periods, freq="B")
+    np.random.seed(42)
+    n = len(tickers_list)
+    corr = np.eye(n) * 0.3 + 0.7
+    try:
+        L = np.linalg.cholesky(corr)
+    except np.linalg.LinAlgError:
+        L = np.eye(n)
+    noise = np.random.normal(0, 1, (len(dates), n))
+    prices = pd.DataFrame(np.exp(np.cumsum(0.0003 + 0.015 * (noise @ L.T), axis=0)), index=dates, columns=tickers_list)
+    prices *= np.linspace(80, 250, n)
+    if "BND" in prices.columns:
+        prices["BND"] = 80 * np.exp(np.cumsum(0.00008 + 0.003 * np.random.normal(0, 1, len(dates))))
+    return prices.clip(lower=5.0)
 
-def optimize_portfolio(exp_returns, cov_matrix, max_vol):
-    constraints = [
-        {'type': 'eq', 'fun': lambda w: np.sum(w) - 1},
-        {'type': 'ineq', 'fun': lambda w: max_vol - np.sqrt(np.dot(w.T, np.dot(cov_matrix, w)))}
-    ]
-    bounds = tuple((0, 1) for _ in tickers)
-    init_guess = np.array([1./len(tickers)] * len(tickers))
+def get_demo_benchmark(years=3):
+    dates = pd.date_range(end=datetime.today(), periods=years * 252, freq="B")
+    np.random.seed(7)
+    rets = 0.00028 + 0.010 * np.random.normal(0, 1, len(dates))
+    return pd.Series(4200 * np.exp(np.cumsum(rets)), index=dates, name="S&P 500").clip(lower=100.0)
 
-    exp_ret_clean = exp_returns.fillna(0).values
+def to_1d_series(obj, name="S&P 500"):
+    if obj is None:
+        return None
+    if isinstance(obj, pd.DataFrame):
+        obj = obj.iloc[:, 0]
+    s = obj.copy() if isinstance(obj, pd.Series) else pd.Series(obj)
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    s.name = name
+    return s
 
-    result = minimize(neg_sharpe, init_guess, args=(exp_ret_clean, cov_matrix),
-                      method='SLSQP', bounds=bounds, constraints=constraints)
+def scalar(x):
+    arr = np.asarray(x).flatten()
+    arr = arr[~pd.isna(arr)]
+    if len(arr) == 0:
+        return np.nan
+    try:
+        return float(arr[-1])
+    except Exception:
+        return np.nan
 
-    if result.success and not np.any(np.isnan(result.x)):
-        weights = result.x
-    else:
-        weights = init_guess
+def period_return(series, lookback):
+    s = to_1d_series(series)
+    if s is None or len(s) <= lookback:
+        return np.nan
+    start = scalar(s.iloc[-(lookback + 1)])
+    end = scalar(s.iloc[-1])
+    if not np.isfinite(start) or not np.isfinite(end) or start == 0:
+        return np.nan
+    return (end / start - 1.0) * 100.0
 
-    weights = np.nan_to_num(weights, nan=0.0)
-    weights = weights / np.sum(weights) if np.sum(weights) > 0 else init_guess
-    return weights
+def fmt_pct(val):
+    if val is None or not np.isfinite(val):
+        return "n/a"
+    return f"{val:+.2f}%"
 
-if st.sidebar.button("Run Simulation"):
-    st.header("Current Market Prices")
-    price_data = yf.download(tickers, period='1mo')['Close']
-    current_prices = price_data.iloc[-1]
-    momentum = ((price_data.iloc[-1] / price_data.iloc[0]) - 1) * 100
+def color_pnl(val):
+    if pd.isna(val):
+        return ""
+    if val > 0:
+        return "color: #14833b; font-weight: 600"
+    if val < 0:
+        return "color: #c62828; font-weight: 600"
+    return "color: #444444"
 
-    prices_df = pd.DataFrame({
-        'Ticker': tickers,
-        'Current Price ($)': current_prices.values,
-        '1-Mo Momentum (%)': momentum.values
-    }).round(4)
-    st.table(prices_df)
+def weighted_period_return(price_df, weight_map, lookback):
+    w = pd.Series(weight_map).reindex(price_df.columns).fillna(0.0)
+    if w.sum() <= 0:
+        return np.nan
+    w = w / w.sum()
+    return float((price_df.apply(lambda s: period_return(s, lookback)) * w).sum())
 
-    end_date = datetime.now()
-    start_date_long = end_date - timedelta(days=5*365 + 100)
-    hist_data_long = yf.download(tickers, start=start_date_long, end=end_date)['Close']
-    returns_long = hist_data_long.pct_change().dropna()
-    cov_matrix = returns_long.cov() * 252
+def portfolio_drawdown(price_df, weight_map):
+    w = pd.Series(weight_map).reindex(price_df.columns).fillna(0.0)
+    if w.sum() <= 0 or price_df.empty:
+        return np.nan, np.nan, None
+    w = w / w.sum()
+    port = (price_df.ffill() * w).sum(axis=1).dropna()
+    if port.empty:
+        return np.nan, np.nan, None
+    dd = (port.cummax() - port) / port.cummax()
+    return float(dd.iloc[-1]), float(dd.max()), dd
 
-    st.header("Forecasted Annualized Expected Returns (Next ~1 Month Horizon)")
-    expected_returns = pd.Series({t: forecast_expected_return(hist_data_long[t]) for t in tickers})
+def seed_target_lots(weight_map, price_df, capital):
+    last = price_df.iloc[-1].astype(float)
+    try:
+        latest = get_latest_prices(price_df)
+        da = DiscreteAllocation(weight_map, latest, total_portfolio_value=float(capital))
+        shares, leftover = da.lp_portfolio()
+        return {str(k): int(v) for k, v in shares.items()}, float(leftover)
+    except Exception:
+        lots, used = {}, 0.0
+        for t, w in weight_map.items():
+            if w <= 0 or t not in last.index:
+                continue
+            px = float(last[t])
+            if not np.isfinite(px) or px <= 0:
+                continue
+            n = int(round(float(w) * float(capital) / px))
+            if n:
+                lots[t] = n
+                used += n * px
+        return lots, max(float(capital) - used, 0.0)
 
-    forecast_df = pd.DataFrame({
-        'Ticker': tickers,
-        'Forecasted Expected Return (%)': [f"{r*100:.2f}" if not np.isnan(r) else "N/A" for r in expected_returns]
-    })
-    st.table(forecast_df)
-    st.caption("Forecasts based on ARIMA time-series model using historical daily returns. These are estimates only; actual returns may vary significantly. Past performance is not indicative of future results.")
-
-    max_vol = get_max_vol(risk_level)
-    weights = optimize_portfolio(expected_returns, cov_matrix, max_vol)
-
-    alloc_pct = weights * 100
-    alloc_val = weights * initial_capital
-
-    st.header("Optimized Portfolio Allocation (Max Sharpe Ratio)")
-    alloc_df = pd.DataFrame({
-        'Ticker': tickers,
-        'Allocation (%)': alloc_pct.round(1),
-        'Estimated Value ($)': alloc_val.round(2)
-    })
-    st.table(alloc_df)
-
-    fig, ax = plt.subplots()
-    ax.pie(alloc_pct, labels=tickers, autopct='%1.1f%%')
-    st.pyplot(fig)
-
-    start_date_1y = end_date - timedelta(days=365)
-    hist_data = yf.download(tickers + [benchmark_ticker], start=start_date_1y, end=end_date)['Close']
-    normalized = (hist_data / hist_data.iloc[0]) * 100
-    one_year_returns = ((hist_data.iloc[-1] / hist_data.iloc[0]) - 1) * 100
-
-    portfolio_return = np.dot(weights, one_year_returns[tickers])
-    benchmark_return = one_year_returns[benchmark_ticker]
-
-    st.header("1-Year Historical Price Trends (Normalized to 100)")
-    fig_hist, ax_hist = plt.subplots(figsize=(10, 6))
-    for ticker in tickers:
-        ax_hist.plot(normalized.index, normalized[ticker], label=ticker)
-    ax_hist.plot(normalized.index, normalized[benchmark_ticker], label='S&P 500 (Benchmark)', linestyle='--', color='black')
-    ax_hist.set_xlabel("Date")
-    ax_hist.set_ylabel("Normalized Price")
-    ax_hist.legend()
-    st.pyplot(fig_hist)
-
-    st.header("Benchmark Comparison (1-Year Return %)")
-    benchmark_df = pd.DataFrame({
-        'Metric': ['Portfolio Return', 'S&P 500 Return'],
-        'Value (%)': [round(portfolio_return, 4), round(benchmark_return, 4)]
-    })
-    st.table(benchmark_df)
-
-    if esg_note:
-        st.info(esg_note)
-    st.warning("Data is delayed and for informational purposes only. Forecasts are model-based estimates and not guarantees. This is not financial advice. Consult a professional advisor.")
-    st.caption("Powered by yfinance API.")
-
-# Backtesting section
-if run_backtest:
-    st.header("Backtest (5-Year Historical Simulation)")
-    backtest_start = datetime.now() - timedelta(days=5*365 + 100)
-    backtest_data = yf.download(tickers + [benchmark_ticker], start=backtest_start)['Close']
-    backtest_returns = backtest_data.pct_change().dropna()
-
-    strategy_returns = []
-    benchmark_returns = backtest_returns[benchmark_ticker]
-
-    rebalance_dates = pd.date_range(start=backtest_start, end=datetime.now(), freq='3M')
-
-    target_weights = None
-
-    for i in range(len(rebalance_dates)-1):
-        start = rebalance_dates[i]
-        end = rebalance_dates[i+1]
-
-        train_data = backtest_data.loc[:start]
-        train_returns = train_data.pct_change().dropna()
-
-        train_returns_port = train_returns[tickers]
-        cov = train_returns_port.cov() * 252
-
-        exp_ret = pd.Series({t: forecast_expected_return(train_data[t]) for t in tickers})
-
-        current_weights = optimize_portfolio(exp_ret, cov, get_max_vol("Medium"))
-
-        if target_weights is None:
-            target_weights = current_weights
-
-        drift = np.abs(current_weights - target_weights).max()
-        should_rebalance = False
-
-        if rebalance_mode in ["Time-based", "Hybrid"]:
-            should_rebalance = True
-        if rebalance_mode in ["Threshold-based", "Hybrid"]:
-            if drift > (rebalance_threshold / 100):
-                should_rebalance = True
-
-        if should_rebalance:
-            target_weights = current_weights
+def paper_book(weight_map, price_df, capital, ledger, seed_cost_px=None):
+    last = price_df.iloc[-1].astype(float)
+    seed, seed_cash = seed_target_lots(weight_map, price_df, capital)
+    lots = dict(seed)
+    cash = float(seed_cash)
+    cost_tot = {}
+    for t, n in seed.items():
+        px0 = None
+        if seed_cost_px and t in seed_cost_px and np.isfinite(seed_cost_px[t]):
+            px0 = float(seed_cost_px[t])
+        elif t in last.index and np.isfinite(last[t]):
+            px0 = float(last[t])
+        cost_tot[t] = (float(n) * px0) if (px0 is not None and n) else 0.0
+    realized = 0.0
+    for row in ledger:
+        if row.get("Status") != "FILLED — paper":
+            continue
+        t = row.get("Ticker")
+        sh = int(row.get("Shares") or 0)
+        fill_px = row.get("Fill px")
+        px = float(fill_px) if fill_px is not None and np.isfinite(fill_px) else np.nan
+        if not np.isfinite(px) and sh != 0:
+            notion = float(row.get("Notional $") or 0.0)
+            px = notion / float(sh)
+        prev_sh = int(lots.get(t, 0))
+        prev_cost = float(cost_tot.get(t, 0.0))
+        avg = (prev_cost / prev_sh) if prev_sh else np.nan
+        lots[t] = prev_sh + sh
+        if np.isfinite(px):
+            cash -= float(sh) * px
         else:
-            current_weights = target_weights
+            cash -= float(row.get("Notional $") or 0.0)
+        if sh > 0 and np.isfinite(px):
+            cost_tot[t] = prev_cost + float(sh) * px
+        elif sh < 0:
+            sold = abs(sh)
+            if np.isfinite(avg) and np.isfinite(px):
+                realized += (px - avg) * sold
+            remain = lots[t]
+            cost_tot[t] = (avg * remain) if (remain > 0 and np.isfinite(avg)) else 0.0
+        if lots[t] == 0:
+            cost_tot[t] = 0.0
+    rows, mv_total, unreal_total = [], 0.0, 0.0
+    for t, sh in lots.items():
+        if sh == 0:
+            continue
+        px = float(last[t]) if t in last.index and np.isfinite(last[t]) else np.nan
+        mv = float(sh) * px if np.isfinite(px) else np.nan
+        avg = (float(cost_tot.get(t, 0.0)) / float(sh)) if sh else np.nan
+        u_pnl = (px - avg) * float(sh) if (np.isfinite(px) and np.isfinite(avg)) else np.nan
+        u_pct = ((px / avg) - 1.0) * 100.0 if (np.isfinite(px) and np.isfinite(avg) and avg != 0) else np.nan
+        if np.isfinite(mv):
+            mv_total += mv
+        if np.isfinite(u_pnl):
+            unreal_total += u_pnl
+        rows.append({
+            "Ticker": t, "Seed": int(seed.get(t, 0)), "Fills": int(sh - seed.get(t, 0)),
+            "Net shares": int(sh), "Avg cost": avg, "Last px": px,
+            "Market value": mv, "Unreal $": u_pnl, "Unreal %": u_pct,
+        })
+    nav = cash + mv_total
+    for r in rows:
+        mv = r["Market value"]
+        r["Paper %"] = (float(mv) / nav * 100.0) if np.isfinite(mv) and nav else np.nan
+    cols = ["Ticker", "Seed", "Fills", "Net shares", "Avg cost", "Last px",
+            "Market value", "Unreal $", "Unreal %", "Paper %"]
+    pos = pd.DataFrame(rows).sort_values("Ticker") if rows else pd.DataFrame(columns=cols)
+    return pos, cash, mv_total, nav, float(unreal_total), float(realized)
 
-        period_ret = backtest_returns.loc[start:end][tickers]
-        strategy_ret = np.dot(period_ret.mean(), current_weights)
-        strategy_returns.append(strategy_ret)
 
-    strategy_cum = (1 + np.array(strategy_returns)).cumprod()
-    benchmark_cum = (1 + benchmark_returns.loc[rebalance_dates[0]:]).cumprod()
+def fill_cash_preview(weight_map, price_df, capital, ledger):
+    book = paper_book(weight_map, price_df, capital, ledger)
+    cash = book[1]
+    last = price_df.iloc[-1].astype(float)
+    proj = float(cash)
+    for row in ledger:
+        if row.get("Status") != "RECORDED — paper":
+            continue
+        t = row.get("Ticker")
+        sh = int(row.get("Shares") or 0)
+        px = float(last[t]) if t in last.index and np.isfinite(last[t]) else np.nan
+        if not np.isfinite(px):
+            return float(cash), np.nan, np.nan
+        proj -= float(sh) * px
+    shortfall = abs(proj) if np.isfinite(proj) and proj < -0.5 else 0.0
+    return float(cash), float(proj), float(shortfall)
 
-    st.subheader("Cumulative Return (Strategy vs Benchmark)")
-    fig, ax = plt.subplots(figsize=(10, 6))
-    ax.plot(rebalance_dates[1:], strategy_cum, label="Optimized Strategy")
-    ax.plot(benchmark_cum.index, benchmark_cum, label="S&P 500")
-    ax.legend()
-    st.pyplot(fig)
 
-    ann_ret_strategy = (strategy_cum[-1] ** (252 / len(strategy_returns)) - 1) * 100 if len(strategy_returns) > 0 else 0
-    ann_ret_bench = (benchmark_cum[-1] ** (252 / len(benchmark_returns)) - 1) * 100 if len(benchmark_returns) > 0 else 0
 
-    ann_vol_strategy = np.std(strategy_returns) * np.sqrt(252) * 100 if strategy_returns else 0
-    ann_vol_bench = np.std(benchmark_returns) * np.sqrt(252) * 100
 
-    sharpe_strategy = (ann_ret_strategy / 100 - risk_free_rate) / (ann_vol_strategy / 100) if ann_vol_strategy > 0 else 0
-    sharpe_bench = (ann_ret_bench / 100 - risk_free_rate) / (ann_vol_bench / 100) if ann_vol_bench > 0 else 0
+def affordable_tickets(tickets_df, last_px, start_cash):
+    empty = tickets_df.iloc[0:0] if tickets_df is not None else pd.DataFrame()
+    if tickets_df is None or getattr(tickets_df, "empty", True):
+        return empty, empty, float(start_cash)
+    work = tickets_df.copy()
+    sells = work[work["Trade shares"].astype(int) < 0]
+    buys = work[work["Trade shares"].astype(int) > 0]
+    cash = float(start_cash)
+    keep, skip = [], []
+    for _, row in sells.iterrows():
+        t = str(row["Ticker"])
+        sh = int(row["Trade shares"])
+        px = float(last_px[t]) if t in last_px.index and np.isfinite(last_px[t]) else np.nan
+        rec = row.copy()
+        if np.isfinite(px):
+            cash -= float(sh) * px
+            rec["Trade $"] = float(sh) * px
+        keep.append(rec)
+    for _, row in buys.iterrows():
+        t = str(row["Ticker"])
+        sh = int(row["Trade shares"])
+        px = float(last_px[t]) if t in last_px.index and np.isfinite(last_px[t]) else np.nan
+        cost = float(sh) * px if np.isfinite(px) else np.inf
+        rec = row.copy()
+        if np.isfinite(cost):
+            rec["Trade $"] = cost
+        if np.isfinite(cost) and cost <= cash + 0.5:
+            cash -= cost
+            keep.append(rec)
+        else:
+            skip.append(rec)
+    keep_df = pd.DataFrame(keep) if keep else empty
+    skip_df = pd.DataFrame(skip) if skip else empty
+    return keep_df, skip_df, cash
 
-    strategy_cum_series = pd.Series(strategy_cum, index=rebalance_dates[1:])
-    strategy_peak = strategy_cum_series.cummax()
-    strategy_drawdown = (strategy_cum_series - strategy_peak) / strategy_peak * 100
-    max_dd_strategy = strategy_drawdown.min()
 
-    benchmark_cum_series = pd.Series(benchmark_cum, index=benchmark_returns.index)
-    benchmark_peak = benchmark_cum_series.cummax()
-    benchmark_drawdown = (benchmark_cum_series - benchmark_peak) / benchmark_peak * 100
-    max_dd_bench = benchmark_drawdown.min()
+def pack_already_on_ledger(tickets_df, ledger):
+    if tickets_df is None or getattr(tickets_df, "empty", True) or not ledger:
+        return False
+    want = {(str(r["Ticker"]), int(r["Trade shares"])) for _, r in tickets_df.iterrows()}
+    if not want:
+        return False
+    have = {
+        (str(r.get("Ticker")), int(r.get("Shares") or 0))
+        for r in ledger
+        if r.get("Status") in ("RECORDED — paper", "FILLED — paper")
+    }
+    return want.issubset(have)
 
-    calmar_strategy = ann_ret_strategy / -max_dd_strategy if max_dd_strategy != 0 else 0
-    calmar_bench = ann_ret_bench / -max_dd_bench if max_dd_bench != 0 else 0
 
-    roi_strategy = (strategy_cum[-1] / initial_capital - 1) * 100
-    roi_bench = (benchmark_cum[-1] / initial_capital - 1) * 100
+def build_rebalance_plan(price_df, weight_map, capital, cost_pct, threshold, lookback):
+    cols = list(price_df.columns)
+    w = pd.Series(weight_map).reindex(cols).fillna(0.0).astype(float)
+    if w.sum() <= 0 or len(price_df) < max(lookback + 1, 3):
+        return None
+    w = w / w.sum()
+    start_px = price_df.iloc[-(lookback + 1)].astype(float).replace(0, np.nan)
+    last_px = price_df.iloc[-1].astype(float).replace(0, np.nan)
+    shares = ((w * float(capital)) / start_px).fillna(0.0)
+    current_value = (shares * last_px).fillna(0.0)
+    nav = float(current_value.sum())
+    if nav <= 0:
+        return None
+    current_w = current_value / nav
+    target_value = w * nav
+    dollar_trade = target_value - current_value
+    share_trade = (dollar_trade / last_px).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    drift = current_w - w
+    action, shs, dols = [], [], []
+    for t in cols:
+        sh = float(share_trade[t])
+        if abs(sh) < 0.5:
+            action.append("Hold"); shs.append(0); dols.append(0.0)
+        elif sh > 0:
+            action.append(f"Buy {int(round(sh))}"); shs.append(int(round(sh))); dols.append(float(dollar_trade[t]))
+        else:
+            action.append(f"Sell {int(round(abs(sh)))}"); shs.append(-int(round(abs(sh)))); dols.append(float(dollar_trade[t]))
+    plan = pd.DataFrame({"Ticker": cols, "Target %": (w * 100).values, "Current %": (current_w * 100).values,
+                         "Drift pts": (drift * 100).values, "Past threshold": np.where(drift.abs() >= threshold, "Yes", "No"),
+                         "Trade $": dols, "Trade shares": shs, "Action": action})
+    plan["_abs_drift"] = plan["Drift pts"].abs()
+    plan = plan.sort_values("_abs_drift", ascending=False).drop(columns=["_abs_drift"]).reset_index(drop=True)
+    turnover = 0.5 * float(np.abs(dols).sum())
+    return {"plan": plan, "nav": nav, "turnover_pct": turnover / nav if nav else 0.0,
+            "est_cost": float(np.abs(dols).sum()) * float(cost_pct),
+            "needs_rebalance": bool((drift.abs() >= threshold).any()), "max_drift": float(drift.abs().max()),
+            "as_of": price_df.index[-1], "from": price_df.index[-(lookback + 1)]}
 
-    st.subheader("Backtest Metrics")
-    metrics_df = pd.DataFrame({
-        'Metric': [
-            'Annualized Return (%)',
-            'Annualized Volatility (%)',
-            'Sharpe Ratio',
-            'Max Drawdown (%)',
-            'Calmar Ratio',
-            'ROI (Total Return %)'
-        ],
-        'Strategy': [
-            round(ann_ret_strategy, 2),
-            round(ann_vol_strategy, 2),
-            round(sharpe_strategy, 2),
-            round(max_dd_strategy, 2),
-            round(calmar_strategy, 2),
-            round(roi_strategy, 2)
-        ],
-        'S&P 500': [
-            round(ann_ret_bench, 2),
-            round(ann_vol_bench, 2),
-            round(sharpe_bench, 2),
-            round(max_dd_bench, 2),
-            round(calmar_bench, 2),
-            round(roi_bench, 2)
-        ]
-    })
-    st.table(metrics_df)
+def run_daily_backtest(price_df, weight_map, capital, mode, threshold, cost_pct):
+    cols = list(price_df.columns)
+    w_tgt = pd.Series(weight_map).reindex(cols).fillna(0.0).astype(float)
+    if w_tgt.sum() <= 0 or len(price_df) < 10:
+        return None
+    w_tgt = w_tgt / w_tgt.sum()
+    px = price_df[cols].ffill().dropna(how="all")
+    rets = px.pct_change().replace([np.inf, -np.inf], 0.0).clip(-0.4, 0.4).fillna(0.0)
+    n = len(px)
+    port = np.zeros(n); bh = np.zeros(n)
+    port[0] = float(capital); bh[0] = float(capital)
+    w_cur = w_tgt.copy(); w_bh = w_tgt.copy()
+    days_since = 0; reb_count = 0; cost_paid = 0.0
+    for i in range(1, n):
+        r = rets.iloc[i].reindex(cols).fillna(0.0)
+        port[i] = port[i - 1] * (1.0 + float((w_cur * r).sum()))
+        bh[i] = bh[i - 1] * (1.0 + float((w_bh * r).sum()))
+        w_cur = w_cur * (1.0 + r)
+        if w_cur.sum() > 0:
+            w_cur = w_cur / w_cur.sum()
+        w_bh = w_bh * (1.0 + r)
+        if w_bh.sum() > 0:
+            w_bh = w_bh / w_bh.sum()
+        days_since += 1
+        do_reb = False
+        if mode in ("Quarterly", "Hybrid") and days_since >= 63:
+            do_reb = True
+        if mode in ("Threshold", "Hybrid") and float((w_cur - w_tgt).abs().max()) >= threshold:
+            do_reb = True
+        if do_reb:
+            traded = float((w_cur - w_tgt).abs().sum())
+            fee = float(port[i]) * float(cost_pct) * traded
+            port[i] = max(port[i] - fee, 1.0)
+            cost_paid += fee
+            w_cur = w_tgt.copy()
+            days_since = 0
+            reb_count += 1
+    pv = pd.Series(port, index=px.index, name="Portfolio")
+    bhv = pd.Series(bh, index=px.index, name="Buy & Hold")
+    daily = pv.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    years = max((px.index[-1] - px.index[0]).days / 365.25, 1.0 / 252)
+    final = float(pv.iloc[-1])
+    ann_ret = (final / float(capital)) ** (1.0 / years) - 1.0 if final > 0 else np.nan
+    ann_vol = float(daily.std() * np.sqrt(252)) if len(daily) > 2 else np.nan
+    sharpe = float(ann_ret / ann_vol) if np.isfinite(ann_vol) and ann_vol > 1e-8 else np.nan
+    dd = (pv.cummax() - pv) / pv.cummax()
+    return {"pv": pv, "bh": bhv, "final": final, "ann_ret": ann_ret, "ann_vol": ann_vol,
+            "sharpe": sharpe, "max_dd": float(dd.max()) if len(dd) else np.nan,
+            "reb_count": reb_count, "cost_paid": cost_paid, "days": n}
 
-    st.warning("Backtest is illustrative. Assumes rebalancing according to selected mode, no transaction costs, no slippage. Past performance is not indicative of future results.")
+def extract_close(data, ticker=None):
+    if data is None or getattr(data, "empty", True):
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        close = data["Close"].copy() if "Close" in data.columns.get_level_values(0) else data.iloc[:, [0]].copy()
+    elif "Close" in data.columns:
+        close = data[["Close"]].copy()
+    else:
+        close = data.iloc[:, [0]].copy()
+    if isinstance(close, pd.Series):
+        close = close.to_frame()
+    close.columns = [str(c).upper() for c in close.columns]
+    if ticker and close.shape[1] == 1:
+        close.columns = [ticker]
+    return close
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_one_ticker(ticker, years):
+    end = datetime.today(); start = end - timedelta(days=years * 365 + 30)
+    try:
+        data = yf.download(ticker, start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"), auto_adjust=True, progress=False, threads=False)
+        close = extract_close(data, ticker)
+        if close is None or close.empty:
+            return None
+        close = close.ffill().bfill()
+        return close if close.iloc[:, 0].notna().sum() >= 50 else None
+    except Exception:
+        return None
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_yfinance_prices(tickers_tuple, years):
+    tickers_list = [str(t).upper() for t in tickers_tuple]
+    end = datetime.today(); start = end - timedelta(days=years * 365 + 30)
+    dropped = []
+    try:
+        data = yf.download(tickers_list, start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"), auto_adjust=True, progress=False, threads=False)
+        prices = extract_close(data)
+        prices = pd.DataFrame() if prices is None else prices.dropna(how="all")
+        if not prices.empty:
+            keep = [c for c in prices.columns if prices[c].notna().sum() > 50]
+            prices = prices[keep].ffill().bfill() if keep else pd.DataFrame()
+        for t in [x for x in tickers_list if x not in list(prices.columns)]:
+            one = fetch_one_ticker(t, years)
+            if one is not None:
+                prices = one.join(prices, how="outer") if not prices.empty else one.copy()
+            else:
+                dropped.append(t)
+        if prices.empty:
+            return None, False, "yfinance returned empty data", dropped
+        prices = prices.ffill().bfill()[[t for t in tickers_list if t in prices.columns]]
+        if len(prices) < 100:
+            return None, False, f"Too few rows ({len(prices)})", dropped
+        msg = f"Loaded {len(prices)} trading days for {list(prices.columns)}"
+        if dropped:
+            msg += f" | still missing: {dropped}"
+        return prices, True, msg, dropped
+    except Exception as e:
+        return None, False, f"yfinance error: {str(e)[:120]}", tickers_list
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_sp500(years):
+    end = datetime.today(); start = end - timedelta(days=years * 365 + 30)
+    try:
+        data = yf.download("^GSPC", start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"), auto_adjust=True, progress=False, threads=False)
+        series = to_1d_series(extract_close(data, "S&P 500"), "S&P 500")
+        if series is None or len(series) < 100:
+            return None, False, "S&P 500 too short"
+        return series, True, f"Loaded {len(series)} S&P 500 days"
+    except Exception as e:
+        return None, False, f"S&P 500 error: {str(e)[:120]}"
+
+def load_prices(tickers, years, force_demo_flag):
+    if force_demo_flag:
+        return get_demo_prices(tickers, years), get_demo_benchmark(years), "Demo (forced)", "Demo S&P 500", "Force Demo Mode is ON — using synthetic data.", []
+    prices, success, msg, dropped = fetch_yfinance_prices(tuple(tickers), years)
+    bench, b_ok, b_msg = fetch_sp500(years)
+    if not success or prices is None:
+        prices = get_demo_prices(tickers, years)
+        source, message, dropped = "Demo (fallback)", f"Live fetch failed → {msg}. Switched to synthetic data.", []
+    else:
+        source, message = "Live (yfinance)", msg
+    if not (b_ok and bench is not None):
+        bench = get_demo_benchmark(years)
+        bench_source = f"Demo S&P 500 ({b_msg})"
+    else:
+        bench_source = "Live S&P 500 (^GSPC)"
+    return prices, to_1d_series(bench, "S&P 500"), source, bench_source, message, dropped
+
+def optimize_weights(mu, S, tickers_list, risk):
+    bounds = risk_bounds(tickers_list, risk)
+    target_vol = VOL_TARGETS[risk]
+    sleeve = BND_BOUNDS[risk]
+    method = f"target vol {target_vol:.0%} + BND sleeve {sleeve[0]:.0%}-{sleeve[1]:.0%}"
+    try:
+        ef = EfficientFrontier(mu, S, weight_bounds=bounds)
+        ef.add_objective(objective_functions.L2_reg, gamma=L2_GAMMA)
+        ef.efficient_risk(target_vol)
+        return ef.clean_weights(cutoff=0.02), method
+    except Exception:
+        try:
+            ef = EfficientFrontier(mu, S, weight_bounds=bounds)
+            ef.add_objective(objective_functions.L2_reg, gamma=L2_GAMMA)
+            ef.max_sharpe(risk_free_rate=0.03)
+            return ef.clean_weights(cutoff=0.02), method + " (max Sharpe inside sleeve)"
+        except Exception:
+            lo, hi = sleeve
+            bnd = (lo + hi) / 2 if "BND" in tickers_list else 0.0
+            rest = [t for t in tickers_list if t != "BND"]
+            w = {t: ((1 - bnd) / len(rest) if rest else 0.0) for t in rest}
+            if "BND" in tickers_list:
+                w["BND"] = bnd
+            return w, method + " (sleeve fallback)"
+
+need_reload = (
+    st.session_state.prices is None or st.session_state.last_tickers != tickers
+    or st.session_state.last_backtest_years != backtest_years or st.session_state.last_force_demo != force_demo
+)
+if need_reload:
+    with st.spinner("Loading market data..."):
+        prices, bench, source, bench_source, message, dropped = load_prices(tickers, backtest_years, force_demo)
+        st.session_state.prices = prices
+        st.session_state.benchmark = bench
+        st.session_state.data_source = source
+        st.session_state.benchmark_source = bench_source
+        st.session_state.load_message = message
+        st.session_state.dropped_tickers = dropped
+        st.session_state.status_shown = False
+        st.session_state.last_tickers = tickers
+        st.session_state.last_backtest_years = backtest_years
+        st.session_state.last_force_demo = force_demo
+
+if st.session_state.load_message and not st.session_state.status_shown:
+    (st.success if "Live" in st.session_state.data_source else st.info)(st.session_state.load_message)
+    if st.session_state.dropped_tickers:
+        st.warning(f"Live fetch could not load: {st.session_state.dropped_tickers}")
+    st.session_state.status_shown = True
+
+prices = st.session_state.prices
+benchmark = to_1d_series(st.session_state.benchmark, "S&P 500")
+non_esg = ["JPM"] if esg_toggle else []
+active_tickers = [t for t in prices.columns if t not in non_esg] or list(prices.columns)
+prices = prices[active_tickers]
+returns = prices.pct_change().replace([np.inf, -np.inf], np.nan).clip(-0.5, 0.5)
+returns = returns.dropna(thresh=max(1, int(len(returns.columns) * 0.5))).dropna(how="all", axis=1)
+if returns.empty:
+    st.error("No usable returns after cleaning.")
+    st.stop()
+
+mu = expected_returns.mean_historical_return(prices).fillna(0.0).clip(-0.3, 0.3)
+if mu.max() <= 0.03:
+    mu = mu + 0.06
+try:
+    S = risk_models.CovarianceShrinkage(prices).ledoit_wolf()
+except Exception:
+    S = risk_models.sample_cov(prices)
+S = pd.DataFrame(np.nan_to_num(np.asarray(S), nan=0.0, posinf=1.0, neginf=-1.0),
+                 index=list(prices.columns), columns=list(prices.columns))
+S = (S + S.T) / 2
+S.values[np.diag_indices_from(S)] += 1e-6
+
+target_vol = VOL_TARGETS[risk_level]
+model_weights, opt_method = optimize_weights(mu, S, list(prices.columns), risk_level)
+
+with tab1:
+    st.subheader("Optimized Portfolio")
+    st.markdown("Risk sets a BND sleeve, then the optimizer fills the rest. Simulation only.")
+    st.caption(f"Data source: **{st.session_state.data_source}**")
+    use_override = st.checkbox("Use my weights instead of the optimizer", value=st.session_state.use_override)
+    st.session_state.use_override = use_override
+    if use_override:
+        cols = st.columns(min(6, len(active_tickers)))
+        raw_override = {}
+        for i, t in enumerate(active_tickers):
+            raw_override[t] = cols[i % len(cols)].slider(t, 0, 100, int(round(model_weights.get(t, 0) * 100)), key=f"ow_{t}")
+        total_raw = sum(raw_override.values())
+        weights = dict(model_weights) if total_raw <= 0 else {t: raw_override[t] / total_raw for t in active_tickers}
+        weight_source = "Optimizer (override empty)" if total_raw <= 0 else "User override"
+    else:
+        weights = dict(model_weights); weight_source = "Optimizer"
+
+    excluded = [t for t, w in weights.items() if w <= 0]
+    cur_dd, peak_dd, dd_series = portfolio_drawdown(prices, weights)
+    rb_lookback = {"Quarterly": 63, "Threshold": 21, "Hybrid": 42}.get(rebalance_mode, 21)
+    rb = build_rebalance_plan(prices, weights, initial_capital, trans_cost_pct, threshold_pct, rb_lookback)
+    bnd_w = float(weights.get("BND", 0.0))
+    lo_b, hi_b = BND_BOUNDS[risk_level] if "BND" in active_tickers else (0, 0)
+    book_vol = portfolio_vol(weights, S)
+    stop_hit = np.isfinite(cur_dd) and cur_dd >= stop_loss_pct / 100.0
+
+    v1, v2, v3 = st.columns(3)
+    v1.metric("Risk setting", risk_level)
+    v2.metric("Target vol", f"{target_vol:.0%}")
+    v3.metric("Estimated book vol", f"{book_vol:.0%}" if np.isfinite(book_vol) else "n/a")
+    why = (f"Risk **{risk_level}** → target **{target_vol:.0%}** vol, BND sleeve **{lo_b:.0%}–{hi_b:.0%}**. "
+           f"Actual BND **{bnd_w:.0%}**. Estimated book vol **{book_vol:.0%}**. Method: **{opt_method}**.")
+    if excluded:
+        why += f" Cutoff: **{', '.join(excluded)}**."
+    st.info(why)
+    df = pd.DataFrame(list(weights.items()), columns=["Ticker", "Weight"]).sort_values("Weight", ascending=False).reset_index(drop=True)
+    left, right = st.columns([1.1, 1])
+    with left:
+        st.dataframe(df.style.format({"Weight": "{:.1%}"}), use_container_width=True, hide_index=True)
+        st.caption(f"Weight source: **{weight_source}**")
+    with right:
+        pie_df = df[df["Weight"] > 0].copy()
+        fig_pie = go.Figure(data=[go.Pie(labels=pie_df["Ticker"], values=pie_df["Weight"], hole=0.35, textinfo="label+percent")])
+        fig_pie.update_layout(title="Target Allocation", height=320, margin=dict(t=40, b=10, l=10, r=10))
+        st.plotly_chart(fig_pie, use_container_width=True)
+    try:
+        latest = get_latest_prices(prices)
+        da = DiscreteAllocation(weights, latest, total_portfolio_value=initial_capital)
+        shares, leftover = da.lp_portfolio()
+        st.write("**Suggested whole-share allocation**")
+        st.dataframe(pd.DataFrame(list(shares.items()), columns=["Ticker", "Shares"]), use_container_width=True, hide_index=True)
+        st.metric("Cash Leftover", f"${leftover:,.2f}")
+    except Exception as e:
+        st.warning(f"Share allocation skipped: {str(e)[:120]}")
+    st.info("Simulated target only. Not a trade recommendation.")
+
+with tab2:
+    st.subheader("Backtest Results")
+    st.caption("Daily path. Simulation only.")
+    if st.button("Run Full Backtest", type="primary"):
+        with st.spinner("Walking the daily path..."):
+            bt = run_daily_backtest(prices, weights, initial_capital, rebalance_mode, threshold_pct, trans_cost_pct)
+        if bt is None:
+            st.error("Not enough data to backtest.")
+        else:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=bt["pv"].index, y=bt["pv"], name="Portfolio (rebalanced)", line=dict(width=2)))
+            fig.add_trace(go.Scatter(x=bt["bh"].index, y=bt["bh"], name="Buy & Hold (same start weights)"))
+            fig.update_layout(title="Cumulative Portfolio Value (daily)", yaxis_title="Value ($)", height=450)
+            st.plotly_chart(fig, use_container_width=True)
+            c = st.columns(4)
+            c[0].metric("Final Value", f"${bt['final']:,.0f}")
+            c[1].metric("Annualized Return", f"{bt['ann_ret']:.1%}" if np.isfinite(bt["ann_ret"]) else "n/a")
+            c[2].metric("Sharpe Ratio", f"{bt['sharpe']:.2f}" if np.isfinite(bt["sharpe"]) else "n/a")
+            c[3].metric("Max Drawdown", f"-{bt['max_dd']:.1%}" if np.isfinite(bt["max_dd"]) else "n/a")
+
+with tab3:
+    st.subheader("Sensitivity Analysis")
+    if st.button("Run Full Sensitivity Sweep", type="primary"):
+        with st.spinner("Running 18 parallel backtests..."):
+            def run_scenario(r, th, c):
+                w, _ = optimize_weights(mu, S, list(prices.columns), r)
+                bt = run_daily_backtest(prices, w, initial_capital, "Hybrid", th, c)
+                if bt is None:
+                    return {"Risk": r, "Threshold (%)": th * 100, "Cost (%)": c * 100, "Sharpe": np.nan}
+                return {"Risk": r, "BND %": w.get("BND", 0) * 100, "Threshold (%)": th * 100,
+                        "Cost (%)": c * 100, "Annual Return": bt["ann_ret"], "Sharpe": bt["sharpe"],
+                        "Max Drawdown": bt["max_dd"], "Final Value": bt["final"]}
+            start_time = time.time()
+            scenarios = joblib.Parallel(n_jobs=-1)(joblib.delayed(run_scenario)(r, th, c) for r in ["Low", "Medium", "High"] for th in [0.03, 0.05, 0.10] for c in [0.001, 0.005])
+            st.success(f"Completed 18 scenarios in {time.time() - start_time:.1f} seconds")
+            sens = pd.DataFrame(scenarios).sort_values("Sharpe", ascending=False).reset_index(drop=True)
+            st.caption("Same live window. Hybrid path. Simulation only — not a forecast.")
+            st.dataframe(
+                sens.style.format({
+                    "BND %": "{:.1f}%",
+                    "Threshold (%)": "{:.0f}%",
+                    "Cost (%)": "{:.1f}%",
+                    "Annual Return": "{:.1%}",
+                    "Sharpe": "{:.2f}",
+                    "Max Drawdown": "{:.1%}",
+                    "Final Value": "${:,.0f}",
+                }, na_rep="n/a"),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+with tab4:
+    st.subheader("Live Insights")
+    st.caption(f"**{st.session_state.data_source}** • {weight_source}")
+    try:
+        latest_prices = prices.iloc[-1]; prev_prices = prices.iloc[-2]
+        daily_pct = ((latest_prices / prev_prices) - 1) * 100
+        five_day_pct = prices.apply(lambda s: period_return(s, 5))
+        one_month_pct = prices.apply(lambda s: period_return(s, 21))
+        sp_1d = period_return(benchmark, 1); sp_5d = period_return(benchmark, 5); sp_1m = period_return(benchmark, 21)
+        insight_df = pd.DataFrame({"Latest Price": latest_prices.astype(float), "1-Day %": daily_pct.astype(float),
+                                  "5-Day %": five_day_pct.astype(float), "1-Month %": one_month_pct.astype(float),
+                                  "vs S&P 1-Day": (daily_pct - sp_1d).astype(float),
+                                  "vs S&P 5-Day": (five_day_pct - sp_5d).astype(float),
+                                  "vs S&P 1-Month": (one_month_pct - sp_1m).astype(float)})
+        insight_df.index.name = "Ticker"
+        pct_cols = ["1-Day %", "5-Day %", "1-Month %", "vs S&P 1-Day", "vs S&P 5-Day", "vs S&P 1-Month"]
+        st.dataframe(insight_df.style.format({"Latest Price": "${:.2f}", "1-Day %": "{:+.2f}%", "5-Day %": "{:+.2f}%",
+                    "1-Month %": "{:+.2f}%", "vs S&P 1-Day": "{:+.2f}%", "vs S&P 5-Day": "{:+.2f}%",
+                    "vs S&P 1-Month": "{:+.2f}%"}).map(color_pnl, subset=pct_cols), use_container_width=True)
+    except Exception as e:
+        st.exception(e)
+    st.info("Not an investment recommendation.")
+
+with tab5:
+    st.subheader("Monitoring & Safeguards")
+    issues = []
+    if np.isfinite(cur_dd) and cur_dd >= dd_alert_pct / 100.0:
+        issues.append(f"drawdown {cur_dd:.1%} ≥ {dd_alert_pct}% alert")
+    if stop_hit:
+        issues.append(f"paper stop-loss {stop_loss_pct}% would halt new tickets")
+    if rb is not None and rb["needs_rebalance"]:
+        issues.append(f"drift {rb['max_drift']:.1%} past {threshold_pct:.0%} threshold")
+    if issues:
+        st.warning("Status: Watch — " + "; ".join(issues) + ". No trade was placed.")
+    else:
+        st.success("Status: OK — drawdown under alert and stop. Simulation only.")
+
+    if stop_hit:
+        st.error("Paper stop-loss hit. Current drawdown is at or above the stop. No trade was placed.")
+    elif np.isfinite(cur_dd):
+        st.success("Paper stop-loss is below the stop. Tickets still paper-only.")
+
+    n_tickets = 0 if rb is None else int((rb["plan"]["Action"] != "Hold").sum())
+    n_filled = sum(1 for r in st.session_state.paper_ledger if r.get("Status") == "FILLED — paper")
+    log_lines = [
+        "Paper book is **seeded from target whole shares**, then filled tickets are deltas.",
+        f"Risk **{risk_level}**, BND **{bnd_w:.0%}**, data **{st.session_state.data_source}**.",
+        f"Suggested tickets: **{n_tickets}**. Filled (paper): **{n_filled}**.",
+        "Action: **list / record / paper-fill only**. No orders sent.",
+    ]
+    st.markdown("**Decision log (simulation)**")
+    st.info("\n\n".join(f"- {line}" for line in log_lines))
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Data source", st.session_state.data_source)
+    m2.metric("BND weight", f"{bnd_w:.0%}")
+    m3.metric("Paper stop-loss", f"{stop_loss_pct}%")
+    m4.metric("Estimated book vol", f"{book_vol:.0%}" if np.isfinite(book_vol) else "n/a")
+    d1, d2, d3 = st.columns(3)
+    d1.metric("Current drawdown", f"-{cur_dd:.1%}" if np.isfinite(cur_dd) else "n/a")
+    d2.metric("Peak drawdown", f"-{peak_dd:.1%}" if np.isfinite(peak_dd) else "n/a")
+    d3.metric("Alert level", f"{dd_alert_pct}%")
+    if dd_series is not None and len(dd_series) > 5:
+        fig_dd = go.Figure()
+        fig_dd.add_trace(go.Scatter(x=dd_series.index, y=(-dd_series * 100), name="Drawdown %", fill="tozeroy"))
+        fig_dd.add_hline(y=-dd_alert_pct, line_dash="dash", line_color="orange", annotation_text="Alert")
+        fig_dd.add_hline(y=-stop_loss_pct, line_dash="dot", line_color="red", annotation_text="Stop")
+        fig_dd.update_layout(height=280, margin=dict(t=20, b=20), yaxis_title="Drawdown (%)")
+        st.plotly_chart(fig_dd, use_container_width=True)
+
+    st.markdown("**Rebalance Planner (simulation only)**")
+    show_holds = st.checkbox("Show Hold rows", value=False)
+    tickets = pd.DataFrame()
+    last_px = prices.iloc[-1].astype(float)
+    if rb is None:
+        st.warning("Not enough history to build a rebalance plan.")
+    else:
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Simulated NAV", f"${rb['nav']:,.0f}")
+        r2.metric("Max drift", f"{rb['max_drift']:.1%}")
+        r3.metric("Turnover", f"{rb['turnover_pct']:.1%}")
+        r4.metric("Est. cost", f"${rb['est_cost']:,.2f}")
+        plan_view = rb["plan"].copy()
+        if not show_holds:
+            plan_view = plan_view[plan_view["Action"] != "Hold"]
+        if plan_view.empty:
+            st.success("No simulated buys or sells. Everything is Hold.")
+        else:
+            st.dataframe(plan_view.style.format({
+                "Target %": "{:.1f}%", "Current %": "{:.1f}%", "Drift pts": "{:+.2f}",
+                "Trade shares": "{:.0f}", "Trade $": "${:+,.0f}",
+            }), use_container_width=True, hide_index=True)
+
+        st.markdown("**Suggested tickets (not sent)**")
+        raw_tickets = rb["plan"][rb["plan"]["Action"] != "Hold"].copy()
+        book_now = paper_book(
+            weights, prices, initial_capital, st.session_state.paper_ledger,
+            seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+        )
+        start_cash = float(book_now[1])
+        tickets, skipped, leftover_after = affordable_tickets(raw_tickets, last_px, start_cash)
+        if stop_hit:
+            st.caption("Paper stop-loss is ON. Record is blocked.")
+        if raw_tickets.empty:
+            st.caption("No paper tickets.")
+        else:
+            st.caption(
+                "Sells first, then buys the leftover cash can pay at last close. "
+                "Dropped buys stay off the Record pack. Simulation only."
+            )
+            blotter = tickets[["Ticker", "Action", "Trade shares", "Trade $"]].rename(
+                columns={"Trade shares": "Shares", "Trade $": "Notional $"}
+            ) if not tickets.empty else pd.DataFrame(columns=["Ticker", "Action", "Shares", "Notional $"])
+            if not blotter.empty:
+                blotter.insert(0, "Side", blotter["Action"].str.split().str[0])
+                blotter["Status"] = "HALTED — paper stop" if stop_hit else "PAPER — not sent"
+                st.dataframe(blotter.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
+                             use_container_width=True, hide_index=True)
+            else:
+                st.caption("No affordable tickets after cash check.")
+            if not skipped.empty:
+                skip_view = skipped[["Ticker", "Action", "Trade shares", "Trade $"]].rename(
+                    columns={"Trade shares": "Shares", "Trade $": "Notional $"}
+                )
+                skip_view.insert(0, "Side", skip_view["Action"].str.split().str[0])
+                skip_view["Status"] = "SKIPPED — cannot pay"
+                st.caption("Dropped (leftover cash cannot pay these buys):")
+                st.dataframe(skip_view.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
+                             use_container_width=True, hide_index=True)
+
+        has_recorded = any(r.get("Status") == "RECORDED — paper" for r in st.session_state.paper_ledger)
+        pack_on_ledger = pack_already_on_ledger(tickets, st.session_state.paper_ledger)
+        _, proj_cash, fill_short = fill_cash_preview(
+            weights, prices, initial_capital, st.session_state.paper_ledger
+        )
+        cash_blocks_fill = bool(has_recorded) and (not np.isfinite(proj_cash) or proj_cash < -0.5)
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            record = st.button(
+                "Record these tickets",
+                type="primary",
+                disabled=(tickets.empty or stop_hit or pack_on_ledger),
+            )
+        with b2:
+            fill = st.button("Fill recorded (paper)", disabled=(not has_recorded or cash_blocks_fill))
+        with b3:
+            clear = st.button("Clear paper ledger")
+        with b4:
+            restore = st.button("Restore saved book")
+        if pack_on_ledger and not tickets.empty and not stop_hit:
+            st.caption("This pack is already on the paper ledger. Clear before recording it again.")
+        if cash_blocks_fill:
+            if not np.isfinite(proj_cash):
+                st.warning("Fill blocked. A recorded ticket has no last close. Simulation only.")
+            else:
+                st.warning(
+                    "Fill blocked. These tickets would overspend leftover cash by {:,.0f} dollars. "
+                    "Recorded tickets stay recorded. Simulation only.".format(fill_short)
+                )
+        if record and not tickets.empty and not stop_hit and not pack_on_ledger:
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for _, row in tickets.iterrows():
+                st.session_state.paper_ledger.append({
+                    "ID": f"P{st.session_state.paper_ticket_seq:04d}",
+                    "Time": now,
+                    "Side": str(row["Action"]).split()[0],
+                    "Ticker": row["Ticker"],
+                    "Shares": int(row["Trade shares"]),
+                    "Notional $": float(row["Trade $"]),
+                    "Fill px": np.nan,
+                    "Status": "RECORDED — paper",
+                })
+                st.session_state.paper_ticket_seq += 1
+            save_paper_state()
+            st.success("Recorded paper tickets. Not sent.")
+            st.rerun()
+        if fill and not cash_blocks_fill:
+            for row in st.session_state.paper_ledger:
+                if row.get("Status") != "RECORDED — paper":
+                    continue
+                t = row["Ticker"]
+                px = float(last_px[t]) if t in last_px.index and np.isfinite(last_px[t]) else np.nan
+                row["Fill px"] = px
+                if np.isfinite(px) and int(row["Shares"]) != 0:
+                    row["Notional $"] = float(row["Shares"]) * px
+                row["Status"] = "FILLED — paper"
+            save_paper_state()
+            st.success("Paper-filled tickets at last close. Not sent.")
+            st.rerun()
+        if clear:
+            st.session_state.paper_ledger = []
+            st.session_state.paper_cash = None
+            st.info("Paper ledger cleared. Seed lots remain. Saved book on disk is unchanged.")
+            st.rerun()
+        if restore:
+            parsed = load_paper_state_from_disk()
+            if apply_paper_state(parsed) and parsed and parsed[0]:
+                st.success("Restored the last saved paper book. Simulation only.")
+            else:
+                st.warning("No saved paper book on this Space yet. Record and Fill first.")
+            st.rerun()
+
+    st.markdown("**Paper ledger**")
+    if not st.session_state.paper_ledger:
+        st.caption("Empty. Seed lots still show below.")
+    else:
+        led = pd.DataFrame(st.session_state.paper_ledger)
+        def _px(v):
+            return "—" if pd.isna(v) else f"${v:,.2f}"
+        st.dataframe(led.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}", "Fill px": _px}),
+                     use_container_width=True, hide_index=True)
+
+    override_fp = None
+    if st.session_state.get("use_override"):
+        override_fp = tuple(sorted((str(k), round(float(v), 4)) for k, v in weights.items()))
+    cost_fp = (
+        str(risk_level),
+        bool(esg_toggle),
+        bool(st.session_state.get("use_override")),
+        float(initial_capital),
+        tuple(tickers),
+        override_fp,
+    )
+    last_px_now = prices.iloc[-1].astype(float)
+    if st.session_state.paper_cost_fp != cost_fp:
+        st.session_state.paper_seed_cost = {
+            str(t): float(last_px_now[t])
+            for t in prices.columns
+            if t in last_px_now.index and np.isfinite(last_px_now[t])
+        }
+        st.session_state.paper_cost_fp = cost_fp
+        save_paper_state()
+    pos_df, paper_cash, paper_mv, paper_nav, paper_unreal, paper_realized = paper_book(
+        weights, prices, initial_capital, st.session_state.paper_ledger,
+        seed_cost_px=st.session_state.paper_seed_cost,
+    )
+    st.session_state.paper_cash = paper_cash
+    overspent = paper_cash < -0.5
+    show_cash = 0.0 if overspent else paper_cash
+    st.markdown("**Paper positions (seed + filled deltas)**")
+    st.caption(
+        "Seed cost is last close when this book was opened. "
+        "Cost resets only if you change capital, tickers, risk, ESG, or override sliders. "
+        "Clear ledger and Refresh do not reset cost. "
+        "This Space saves the last Record/Fill book on disk. A full rebuild can still wipe it. Not a live book."
+    )
+    if overspent:
+        shortfall = abs(paper_cash)
+        st.warning(
+            "Paper cash would be negative by {:,.0f} dollars. "
+            "Fills used more cash than leftover. "
+            "Cash on screen is shown as 0 dollars. Simulation only.".format(shortfall)
+        )
+    p1, p2, p3, p4, p5 = st.columns(5)
+    p1.metric("Paper cash", f"${show_cash:,.0f}")
+    p2.metric("Paper holdings", f"${paper_mv:,.0f}")
+    p3.metric("Paper NAV", f"${paper_nav:,.0f}")
+    p4.metric("Unrealized P&L", f"${paper_unreal:+,.0f}" if np.isfinite(paper_unreal) else "n/a")
+    p5.metric("Realized P&L", f"${paper_realized:+,.0f}" if np.isfinite(paper_realized) else "n/a")
+    if pos_df.empty:
+        st.caption("No seed lots.")
+    else:
+        fmt_pos = pos_df.style.format({
+            "Seed": "{:.0f}", "Fills": "{:+.0f}", "Net shares": "{:.0f}",
+            "Avg cost": "${:,.2f}", "Last px": "${:,.2f}", "Market value": "${:,.0f}",
+            "Unreal $": "${:+,.0f}", "Unreal %": "{:+.2f}%", "Paper %": "{:.1f}%",
+        })
+        if "Unreal $" in pos_df.columns:
+            fmt_pos = fmt_pos.map(color_pnl, subset=["Unreal $", "Unreal %"])
+        st.dataframe(fmt_pos, use_container_width=True, hide_index=True)
+        if "Paper %" in pos_df.columns and pos_df["Paper %"].notna().any():
+            top = pos_df.loc[pos_df["Paper %"].idxmax()]
+            top_pct = float(top["Paper %"])
+            if top_pct >= CONC_WARN * 100:
+                st.warning(
+                    "Largest paper name is {} at {:.1f} percent of paper NAV. "
+                    "Watch only. No trade was placed.".format(top["Ticker"], top_pct)
+                )
+            else:
+                st.caption("Largest paper name is {} at {:.1f} percent of paper NAV.".format(top["Ticker"], top_pct))
+        pie_hold = pos_df.dropna(subset=["Market value"]).copy()
+        pie_hold = pie_hold[pie_hold["Market value"] > 0]
+        pie_labels = list(pie_hold["Ticker"].astype(str))
+        pie_vals = [float(v) for v in pie_hold["Market value"].tolist()]
+        cash_share = (float(show_cash) / float(paper_nav)) if (np.isfinite(paper_nav) and paper_nav > 0) else 0.0
+        if show_cash > 0.5 and cash_share >= 0.005:
+            pie_labels.append("Cash")
+            pie_vals.append(float(show_cash))
+        if pie_vals:
+            fig_paper = go.Figure(data=[go.Pie(
+                labels=pie_labels,
+                values=pie_vals,
+                hole=0.35,
+                textinfo="label+percent",
+            )])
+            fig_paper.update_layout(
+                title="Paper book (NAV)",
+                height=360,
+                margin=dict(t=40, b=10, l=10, r=10),
+            )
+            st.plotly_chart(fig_paper, use_container_width=True)
+            st.caption("Holdings by market value. Cash slice hidden under 0.5 percent of paper NAV.")
+        else:
+            st.caption("No positive market values for a pie.")
+
+    dl1, dl2, dl3, dl4 = st.columns(4)
+    with dl1:
+        snap = pd.DataFrame({"Ticker": list(weights.keys()), "Weight": list(weights.values())})
+        snap["Risk"] = risk_level
+        snap["As of"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        st.download_button("Download weights (CSV)", data=snap.to_csv(index=False).encode("utf-8"),
+                           file_name="portfolio_weights.csv", mime="text/csv")
+    with dl2:
+        led_csv = pd.DataFrame(st.session_state.paper_ledger) if st.session_state.paper_ledger else pd.DataFrame(
+            columns=["ID", "Time", "Side", "Ticker", "Shares", "Notional $", "Fill px", "Status"]
+        )
+        st.download_button("Download paper ledger (CSV)", data=led_csv.to_csv(index=False).encode("utf-8"),
+                           file_name="paper_ledger.csv", mime="text/csv")
+    with dl3:
+        st.download_button("Download paper positions (CSV)", data=pos_df.to_csv(index=False).encode("utf-8"),
+                           file_name="paper_positions.csv", mime="text/csv")
+    with dl4:
+        st.download_button(
+            "Download paper book backup",
+            data=json.dumps(paper_state_blob(), default=list).encode("utf-8"),
+            file_name="paper_book_backup.json",
+            mime="application/json",
+        )
+    st.caption("Informational only. No trades are sent. Backup is a simulation file, not a broker account.")
+
+with st.expander("📊 Data & Model Info", expanded=False):
+    st.write(f"• Source: `{st.session_state.data_source}`")
+    st.write(f"• Optimizer: `{opt_method}`")
+    st.caption("Educational tool only. Not financial advice.")
+
+st.caption("v1.86 • Remember paper book • simulation only")
