@@ -14,8 +14,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v1.86", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v1.86")
+st.set_page_config(page_title="AI Portfolio Manager v1.88", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v1.88")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -49,6 +49,10 @@ if "paper_cost_fp" not in st.session_state:
     st.session_state.paper_cost_fp = None
 if "paper_state_loaded" not in st.session_state:
     st.session_state.paper_state_loaded = False
+if "paper_seed_lots" not in st.session_state:
+    st.session_state.paper_seed_lots = {}
+if "paper_seed_cash" not in st.session_state:
+    st.session_state.paper_seed_cash = None
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -77,13 +81,17 @@ def paper_state_blob():
         n = _json_num(v)
         if n is not None:
             cost[str(k)] = n
+    lots = {str(k): int(v) for k, v in (st.session_state.get("paper_seed_lots") or {}).items()}
+    seed_cash = _json_num(st.session_state.get("paper_seed_cash"))
     return {
-        "version": 1,
+        "version": 2,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "paper_ledger": ledger,
         "paper_ticket_seq": int(st.session_state.get("paper_ticket_seq") or 1),
         "paper_seed_cost": cost,
         "paper_cost_fp": st.session_state.get("paper_cost_fp"),
+        "paper_seed_lots": lots,
+        "paper_seed_cash": seed_cash,
     }
 
 
@@ -130,19 +138,35 @@ def parse_paper_state(raw):
     if isinstance(fp, list):
         fp = tuple(tuple(x) if isinstance(x, list) else x for x in fp)
     seq = int(data.get("paper_ticket_seq") or 1)
-    return ledger, max(seq, 1), cost, fp
+    lots = {}
+    for k, v in (data.get("paper_seed_lots") or {}).items():
+        try:
+            lots[str(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    seed_cash = _json_num(data.get("paper_seed_cash"))
+    return ledger, max(seq, 1), cost, fp, lots, seed_cash
 
 
 def apply_paper_state(parsed):
     if not parsed:
         return False
-    ledger, seq, cost, fp = parsed
+    ledger = parsed[0]
+    seq = parsed[1]
+    cost = parsed[2]
+    fp = parsed[3]
+    lots = parsed[4] if len(parsed) > 4 else {}
+    seed_cash = parsed[5] if len(parsed) > 5 else None
     st.session_state.paper_ledger = ledger
     st.session_state.paper_ticket_seq = seq
     if cost:
         st.session_state.paper_seed_cost = cost
     if fp is not None:
         st.session_state.paper_cost_fp = fp
+    if lots:
+        st.session_state.paper_seed_lots = lots
+    if seed_cash is not None:
+        st.session_state.paper_seed_cash = seed_cash
     return True
 
 
@@ -327,9 +351,20 @@ def seed_target_lots(weight_map, price_df, capital):
                 used += n * px
         return lots, max(float(capital) - used, 0.0)
 
-def paper_book(weight_map, price_df, capital, ledger, seed_cost_px=None):
+def paper_book(weight_map, price_df, capital, ledger, seed_cost_px=None, seed_lots=None, seed_cash_locked=None):
     last = price_df.iloc[-1].astype(float)
-    seed, seed_cash = seed_target_lots(weight_map, price_df, capital)
+    if seed_lots:
+        seed = {str(k): int(v) for k, v in seed_lots.items() if int(v)}
+        if seed_cash_locked is not None and np.isfinite(seed_cash_locked):
+            seed_cash = float(seed_cash_locked)
+        else:
+            used = 0.0
+            for t, n in seed.items():
+                if t in last.index and np.isfinite(last[t]):
+                    used += float(n) * float(last[t])
+            seed_cash = max(float(capital) - used, 0.0)
+    else:
+        seed, seed_cash = seed_target_lots(weight_map, price_df, capital)
     lots = dict(seed)
     cash = float(seed_cash)
     cost_tot = {}
@@ -398,7 +433,12 @@ def paper_book(weight_map, price_df, capital, ledger, seed_cost_px=None):
 
 
 def fill_cash_preview(weight_map, price_df, capital, ledger):
-    book = paper_book(weight_map, price_df, capital, ledger)
+    book = paper_book(
+        weight_map, price_df, capital, ledger,
+        seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+        seed_lots=st.session_state.get("paper_seed_lots") or None,
+        seed_cash_locked=st.session_state.get("paper_seed_cash"),
+    )
     cash = book[1]
     last = price_df.iloc[-1].astype(float)
     proj = float(cash)
@@ -451,6 +491,44 @@ def affordable_tickets(tickets_df, last_px, start_cash):
     keep_df = pd.DataFrame(keep) if keep else empty
     skip_df = pd.DataFrame(skip) if skip else empty
     return keep_df, skip_df, cash
+
+
+
+def explain_ticket(row, kind, risk):
+    t = str(row.get("Ticker") or "")
+    sh = int(row.get("Trade shares") or 0)
+    cur = float(row["Current %"]) if "Current %" in row and np.isfinite(row["Current %"]) else np.nan
+    tgt = float(row["Target %"]) if "Target %" in row and np.isfinite(row["Target %"]) else np.nan
+    drift = float(row["Drift pts"]) if "Drift pts" in row and np.isfinite(row["Drift pts"]) else np.nan
+    notion = float(row["Trade $"]) if "Trade $" in row and np.isfinite(row["Trade $"]) else np.nan
+    sleeve = "the {0} bond sleeve".format(risk) if t == "BND" else "the target mix"
+    if kind == "skip":
+        pay = "{:,.0f} dollars".format(abs(notion)) if np.isfinite(notion) else "the buy"
+        return (
+            "Skip {0}: leftover cash cannot pay {1} after higher-priority tickets. "
+            "Not sent.".format(t, pay)
+        )
+    if sh < 0:
+        bits = ["Sell {0} {1}".format(abs(sh), t)]
+        if np.isfinite(cur) and np.isfinite(tgt):
+            bits.append(
+                "it is {0:.1f} percent of the planner book vs a {1:.1f} percent target".format(cur, tgt)
+            )
+        if np.isfinite(drift):
+            bits.append("overweight by {0:.1f} points".format(abs(drift)))
+        bits.append("Selling trims the overweight. Simulation only.")
+        return ": ".join([bits[0], "; ".join(bits[1:-1]) + ". " + bits[-1]]) if len(bits) > 2 else " ".join(bits)
+    bits = ["Buy {0} {1}".format(abs(sh), t)]
+    if np.isfinite(cur) and np.isfinite(tgt):
+        bits.append(
+            "it is {0:.1f} percent of the planner book vs a {1:.1f} percent target".format(cur, tgt)
+        )
+    if t == "BND":
+        bits.append("this tops up {0}".format(sleeve))
+    else:
+        bits.append("this adds toward {0}".format(sleeve))
+    bits.append("Simulation only. Not sent.")
+    return ": ".join([bits[0], "; ".join(bits[1:-1]) + ". " + bits[-1]]) if len(bits) > 2 else " ".join(bits)
 
 
 def pack_already_on_ledger(tickets_df, ledger):
@@ -873,7 +951,7 @@ with tab5:
         "Paper book is **seeded from target whole shares**, then filled tickets are deltas.",
         f"Risk **{risk_level}**, BND **{bnd_w:.0%}**, data **{st.session_state.data_source}**.",
         f"Suggested tickets: **{n_tickets}**. Filled (paper): **{n_filled}**.",
-        "Action: **list / record / paper-fill only**. No orders sent.",
+        "Tickets include a plain-language **why**. Action: **list / record / paper-fill only**. No orders sent.",
     ]
     st.markdown("**Decision log (simulation)**")
     st.info("\n\n".join(f"- {line}" for line in log_lines))
@@ -923,6 +1001,8 @@ with tab5:
         book_now = paper_book(
             weights, prices, initial_capital, st.session_state.paper_ledger,
             seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+            seed_lots=st.session_state.get("paper_seed_lots") or None,
+            seed_cash_locked=st.session_state.get("paper_seed_cash"),
         )
         start_cash = float(book_now[1])
         tickets, skipped, leftover_after = affordable_tickets(raw_tickets, last_px, start_cash)
@@ -954,6 +1034,16 @@ with tab5:
                 st.caption("Dropped (leftover cash cannot pay these buys):")
                 st.dataframe(skip_view.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
                              use_container_width=True, hide_index=True)
+            why = []
+            if not tickets.empty:
+                for _, row in tickets.iterrows():
+                    why.append(explain_ticket(row, "keep", risk_level))
+            if not skipped.empty:
+                for _, row in skipped.iterrows():
+                    why.append(explain_ticket(row, "skip", risk_level))
+            if why:
+                st.markdown("**Why these tickets (simulation)**")
+                st.info('\n\n'.join("- " + line for line in why))
 
         has_recorded = any(r.get("Status") == "RECORDED — paper" for r in st.session_state.paper_ledger)
         pack_on_ledger = pack_already_on_ledger(tickets, st.session_state.paper_ledger)
@@ -1049,27 +1139,33 @@ with tab5:
         override_fp,
     )
     last_px_now = prices.iloc[-1].astype(float)
-    if st.session_state.paper_cost_fp != cost_fp:
-        st.session_state.paper_seed_cost = {
-            str(t): float(last_px_now[t])
-            for t in prices.columns
-            if t in last_px_now.index and np.isfinite(last_px_now[t])
-        }
+    if st.session_state.paper_cost_fp != cost_fp or not st.session_state.get("paper_seed_lots"):
+        fresh_seed, fresh_cash = seed_target_lots(weights, prices, initial_capital)
+        st.session_state.paper_seed_lots = dict(fresh_seed)
+        st.session_state.paper_seed_cash = float(fresh_cash)
+        if st.session_state.paper_cost_fp != cost_fp or not st.session_state.get("paper_seed_cost"):
+            st.session_state.paper_seed_cost = {
+                str(t): float(last_px_now[t])
+                for t in prices.columns
+                if t in last_px_now.index and np.isfinite(last_px_now[t])
+            }
         st.session_state.paper_cost_fp = cost_fp
         save_paper_state()
     pos_df, paper_cash, paper_mv, paper_nav, paper_unreal, paper_realized = paper_book(
         weights, prices, initial_capital, st.session_state.paper_ledger,
         seed_cost_px=st.session_state.paper_seed_cost,
+        seed_lots=st.session_state.paper_seed_lots,
+        seed_cash_locked=st.session_state.paper_seed_cash,
     )
     st.session_state.paper_cash = paper_cash
     overspent = paper_cash < -0.5
     show_cash = 0.0 if overspent else paper_cash
     st.markdown("**Paper positions (seed + filled deltas)**")
     st.caption(
-        "Seed cost is last close when this book was opened. "
-        "Cost resets only if you change capital, tickers, risk, ESG, or override sliders. "
-        "Clear ledger and Refresh do not reset cost. "
-        "This Space saves the last Record/Fill book on disk. A full rebuild can still wipe it. Not a live book."
+        "Seed lots and seed cost lock when this book is opened. "
+        "They reset only if you change capital, tickers, risk, ESG, or override sliders. "
+        "A new last close marks P and L. It does not rebuild seed shares. "
+        "Clear ledger does not reset seed. Not a live book."
     )
     if overspent:
         shortfall = abs(paper_cash)
@@ -1160,4 +1256,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v1.86 • Remember paper book • simulation only")
+st.caption("v1.88 • Seed lots locked • simulation only")
