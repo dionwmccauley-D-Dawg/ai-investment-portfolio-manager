@@ -14,8 +14,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v1.89", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v1.89")
+st.set_page_config(page_title="AI Portfolio Manager v2.06", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.06")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -53,6 +53,8 @@ if "paper_seed_lots" not in st.session_state:
     st.session_state.paper_seed_lots = {}
 if "paper_seed_cash" not in st.session_state:
     st.session_state.paper_seed_cash = None
+if "paper_decisions" not in st.session_state:
+    st.session_state.paper_decisions = []
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -84,7 +86,7 @@ def paper_state_blob():
     lots = {str(k): int(v) for k, v in (st.session_state.get("paper_seed_lots") or {}).items()}
     seed_cash = _json_num(st.session_state.get("paper_seed_cash"))
     return {
-        "version": 2,
+        "version": 3,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "paper_ledger": ledger,
         "paper_ticket_seq": int(st.session_state.get("paper_ticket_seq") or 1),
@@ -92,6 +94,7 @@ def paper_state_blob():
         "paper_cost_fp": st.session_state.get("paper_cost_fp"),
         "paper_seed_lots": lots,
         "paper_seed_cash": seed_cash,
+        "paper_decisions": list(st.session_state.get("paper_decisions") or []),
     }
 
 
@@ -145,7 +148,15 @@ def parse_paper_state(raw):
         except (TypeError, ValueError):
             continue
     seed_cash = _json_num(data.get("paper_seed_cash"))
-    return ledger, max(seq, 1), cost, fp, lots, seed_cash
+    decisions = []
+    for row in data.get("paper_decisions") or []:
+        if not isinstance(row, dict):
+            continue
+        day = str(row.get("date") or "")
+        line = str(row.get("line") or "")
+        if day or line:
+            decisions.append({"date": day, "line": line})
+    return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions
 
 
 def apply_paper_state(parsed):
@@ -157,6 +168,7 @@ def apply_paper_state(parsed):
     fp = parsed[3]
     lots = parsed[4] if len(parsed) > 4 else {}
     seed_cash = parsed[5] if len(parsed) > 5 else None
+    decisions = parsed[6] if len(parsed) > 6 else []
     st.session_state.paper_ledger = ledger
     st.session_state.paper_ticket_seq = seq
     if cost:
@@ -167,6 +179,8 @@ def apply_paper_state(parsed):
         st.session_state.paper_seed_lots = lots
     if seed_cash is not None:
         st.session_state.paper_seed_cash = seed_cash
+    if decisions:
+        st.session_state.paper_decisions = decisions
     return True
 
 
@@ -494,7 +508,7 @@ def affordable_tickets(tickets_df, last_px, start_cash):
 
 
 
-def explain_ticket(row, kind, risk):
+def explain_ticket(row, kind, risk, has_keep=True):
     t = str(row.get("Ticker") or "")
     sh = int(row.get("Trade shares") or 0)
     cur = float(row["Current %"]) if "Current %" in row and np.isfinite(row["Current %"]) else np.nan
@@ -504,15 +518,20 @@ def explain_ticket(row, kind, risk):
     sleeve = "the {0} bond sleeve".format(risk) if t == "BND" else "the target mix"
     if kind == "skip":
         pay = "{:,.0f} dollars".format(abs(notion)) if np.isfinite(notion) else "the buy"
+        if has_keep:
+            return (
+                "Skip {0}: leftover cash cannot pay {1} after higher-priority tickets. "
+                "Not sent.".format(t, pay)
+            )
         return (
-            "Skip {0}: leftover cash cannot pay {1} after higher-priority tickets. "
-            "Not sent.".format(t, pay)
+            "Skip {0}: leftover cash cannot pay {1}. "
+            "No other tickets were kept. Not sent.".format(t, pay)
         )
     if sh < 0:
         bits = ["Sell {0} {1}".format(abs(sh), t)]
         if np.isfinite(cur) and np.isfinite(tgt):
             bits.append(
-                "it is {0:.1f} percent of the planner book vs a {1:.1f} percent target".format(cur, tgt)
+                "it is {0:.1f} percent of the paper book vs a {1:.1f} percent target".format(cur, tgt)
             )
         if np.isfinite(drift):
             bits.append("overweight by {0:.1f} points".format(abs(drift)))
@@ -521,7 +540,7 @@ def explain_ticket(row, kind, risk):
     bits = ["Buy {0} {1}".format(abs(sh), t)]
     if np.isfinite(cur) and np.isfinite(tgt):
         bits.append(
-            "it is {0:.1f} percent of the planner book vs a {1:.1f} percent target".format(cur, tgt)
+            "it is {0:.1f} percent of the paper book vs a {1:.1f} percent target".format(cur, tgt)
         )
     if t == "BND":
         bits.append("this tops up {0}".format(sleeve))
@@ -529,6 +548,79 @@ def explain_ticket(row, kind, risk):
         bits.append("this adds toward {0}".format(sleeve))
     bits.append("Simulation only. Not sent.")
     return ": ".join([bits[0], "; ".join(bits[1:-1]) + ". " + bits[-1]]) if len(bits) > 2 else " ".join(bits)
+
+
+
+def paper_plan_from_book(pos_df, paper_nav, weight_map, last_px, threshold=None):
+    rows = []
+    nav = float(paper_nav) if paper_nav and np.isfinite(paper_nav) else 0.0
+    thresh = threshold
+    for t, w in weight_map.items():
+        if float(w) <= 0:
+            continue
+        net = 0
+        mv = 0.0
+        if pos_df is not None and not getattr(pos_df, "empty", True):
+            hit = pos_df[pos_df["Ticker"].astype(str) == str(t)]
+            if not hit.empty:
+                net = int(hit.iloc[0].get("Net shares") or 0)
+                raw_mv = hit.iloc[0].get("Market value")
+                mv = float(raw_mv) if raw_mv is not None and np.isfinite(raw_mv) else 0.0
+        tgt = float(w) * 100.0
+        cur = (mv / nav * 100.0) if nav > 0 else 0.0
+        drift = cur - tgt
+        px = float(last_px[t]) if t in last_px.index and np.isfinite(last_px[t]) else np.nan
+        target_val = float(w) * nav
+        dollar = target_val - mv
+        sh = int(round(dollar / px)) if np.isfinite(px) and px > 0 else 0
+        if sh < 0:
+            sh = max(sh, -max(net, 0))
+        if abs(sh) < 1:
+            action, sh, notion = "Hold", 0, 0.0
+        elif thresh is not None and np.isfinite(thresh) and abs(drift) < (float(thresh) * 100.0):
+            action, sh, notion = "Hold", 0, 0.0
+        elif sh > 0:
+            action = "Buy {0}".format(sh)
+            notion = float(sh) * px if np.isfinite(px) else float(dollar)
+        else:
+            action = "Sell {0}".format(abs(sh))
+            notion = float(sh) * px if np.isfinite(px) else float(dollar)
+        rows.append({
+            "Ticker": str(t), "Target %": tgt, "Current %": cur, "Drift pts": drift,
+            "Trade $": notion, "Trade shares": int(sh), "Action": action,
+        })
+    if not rows:
+        return pd.DataFrame(columns=["Ticker", "Target %", "Current %", "Drift pts", "Trade $", "Trade shares", "Action"])
+    plan = pd.DataFrame(rows)
+    plan["_abs"] = plan["Drift pts"].abs()
+    return plan.sort_values("_abs", ascending=False).drop(columns=["_abs"]).reset_index(drop=True)
+
+
+
+
+def last_close_label(price_df):
+    try:
+        return pd.Timestamp(price_df.index[-1]).strftime("%Y-%m-%d")
+    except Exception:
+        return "unknown"
+
+
+def record_paper_decision(line):
+    text = str(line or "").strip()
+    if not text:
+        return False
+    day = datetime.now().strftime("%Y-%m-%d")
+    hist = list(st.session_state.get("paper_decisions") or [])
+    entry = {"date": day, "line": text}
+    if hist and hist[-1].get("date") == day:
+        if hist[-1].get("line") == text:
+            return False
+        hist[-1] = entry
+    else:
+        hist.append(entry)
+    st.session_state.paper_decisions = hist[-14:]
+    save_paper_state()
+    return True
 
 
 def pack_already_on_ledger(tickets_df, ledger):
@@ -831,6 +923,34 @@ with tab1:
     if excluded:
         why += f" Cutoff: **{', '.join(excluded)}**."
     st.info(why)
+    try:
+        last_px_b = prices.iloc[-1].astype(float)
+        book_b = paper_book(
+            weights, prices, initial_capital, st.session_state.paper_ledger,
+            seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+            seed_lots=st.session_state.get("paper_seed_lots") or None,
+            seed_cash_locked=st.session_state.get("paper_seed_cash"),
+        )
+        plan_b = paper_plan_from_book(book_b[0], float(book_b[3]), weights, last_px_b, threshold=threshold_pct)
+        if plan_b is not None and not plan_b.empty and "Drift pts" in plan_b.columns:
+            top_b = plan_b.iloc[plan_b["Drift pts"].abs().idxmax()]
+            n_act = int((plan_b["Action"] != "Hold").sum())
+            if n_act == 0:
+                st.success(
+                    "AI decision: Hold as of {0}. Paper drift inside the {1:.0f} percent threshold. "
+                    "Largest drift {2} {3:+.1f} points. Monitoring has tickets and history. Simulation only.".format(
+                        last_close_label(prices), threshold_pct * 100.0, str(top_b["Ticker"]), float(top_b["Drift pts"])
+                    )
+                )
+            else:
+                st.warning(
+                    "AI decision: {0} paper tickets vs the book. "
+                    "Largest drift {1} {2:+.1f} points. Open Monitoring to record. Simulation only. Not sent.".format(
+                        n_act, str(top_b["Ticker"]), float(top_b["Drift pts"])
+                    )
+                )
+    except Exception:
+        pass
     df = pd.DataFrame(list(weights.items()), columns=["Ticker", "Weight"]).sort_values("Weight", ascending=False).reset_index(drop=True)
     left, right = st.columns([1.1, 1])
     with left:
@@ -907,6 +1027,34 @@ with tab4:
     st.subheader("Live Insights")
     st.caption(f"**{st.session_state.data_source}** • {weight_source}")
     try:
+        last_px_i = prices.iloc[-1].astype(float)
+        book_i = paper_book(
+            weights, prices, initial_capital, st.session_state.paper_ledger,
+            seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+            seed_lots=st.session_state.get("paper_seed_lots") or None,
+            seed_cash_locked=st.session_state.get("paper_seed_cash"),
+        )
+        plan_i = paper_plan_from_book(book_i[0], float(book_i[3]), weights, last_px_i, threshold=threshold_pct)
+        if plan_i is not None and not plan_i.empty and "Drift pts" in plan_i.columns:
+            top_i = plan_i.iloc[plan_i["Drift pts"].abs().idxmax()]
+            n_act = int((plan_i["Action"] != "Hold").sum())
+            if n_act == 0:
+                st.success(
+                    "AI decision: Hold as of {0}. Paper drift inside the {1:.0f} percent threshold. "
+                    "Largest drift {2} {3:+.1f} points. Tape below is prices only. Simulation only.".format(
+                        last_close_label(prices), threshold_pct * 100.0, str(top_i["Ticker"]), float(top_i["Drift pts"])
+                    )
+                )
+            else:
+                st.warning(
+                    "AI decision: {0} paper tickets. Largest drift {1} {2:+.1f} points. "
+                    "Open Monitoring to record. Simulation only. Not sent.".format(
+                        n_act, str(top_i["Ticker"]), float(top_i["Drift pts"])
+                    )
+                )
+    except Exception:
+        pass
+    try:
         latest_prices = prices.iloc[-1]; prev_prices = prices.iloc[-2]
         daily_pct = ((latest_prices / prev_prices) - 1) * 100
         five_day_pct = prices.apply(lambda s: period_return(s, 5))
@@ -945,12 +1093,24 @@ with tab5:
     elif np.isfinite(cur_dd):
         st.success("Paper stop-loss is below the stop. Tickets still paper-only.")
 
-    n_tickets = 0 if rb is None else int((rb["plan"]["Action"] != "Hold").sum())
+    last_px_log = prices.iloc[-1].astype(float)
+    book_log = paper_book(
+        weights, prices, initial_capital, st.session_state.paper_ledger,
+        seed_cost_px=st.session_state.get("paper_seed_cost") or None,
+        seed_lots=st.session_state.get("paper_seed_lots") or None,
+        seed_cash_locked=st.session_state.get("paper_seed_cash"),
+    )
+    plan_log = paper_plan_from_book(book_log[0], float(book_log[3]), weights, last_px_log, threshold=threshold_pct)
+    raw_log = plan_log[plan_log["Action"] != "Hold"].copy() if not plan_log.empty else plan_log
+    keep_log, skip_log, _ = affordable_tickets(raw_log, last_px_log, float(book_log[1]))
+    n_tickets = 0 if keep_log is None or keep_log.empty else int(len(keep_log))
+    n_skipped = 0 if skip_log is None or skip_log.empty else int(len(skip_log))
     n_filled = sum(1 for r in st.session_state.paper_ledger if r.get("Status") == "FILLED — paper")
     log_lines = [
         "Paper book is **seeded from target whole shares**, then filled tickets are deltas.",
         f"Risk **{risk_level}**, BND **{bnd_w:.0%}**, data **{st.session_state.data_source}**.",
-        f"Suggested tickets: **{n_tickets}**. Filled (paper): **{n_filled}**.",
+        f"Affordable paper tickets: **{n_tickets}**. Skipped (cannot pay): **{n_skipped}**. Filled (paper): **{n_filled}**.",
+        "AI decision: **Hold** (paper drift inside threshold)." if n_tickets == 0 and n_skipped == 0 else "AI decision: tickets listed below. Still paper-only.",
         "Tickets include a plain-language **why**. Action: **list / record / paper-fill only**. No orders sent.",
     ]
     st.markdown("**Decision log (simulation)**")
@@ -973,47 +1133,70 @@ with tab5:
         fig_dd.update_layout(height=280, margin=dict(t=20, b=20), yaxis_title="Drawdown (%)")
         st.plotly_chart(fig_dd, use_container_width=True)
 
-    st.markdown("**Rebalance Planner (simulation only)**")
-    show_holds = st.checkbox("Show Hold rows", value=False)
     tickets = pd.DataFrame()
     last_px = prices.iloc[-1].astype(float)
+    with st.expander("Model book (not paper lots) — open to compare", expanded=False):
+        st.caption(
+            "This table is the simulated model book. "
+            "It can show a different NAV and different tickets than your paper lots. "
+            "Record uses the paper tickets, not this table. Simulation only."
+        )
+        show_holds = st.checkbox("Show Hold rows", value=False)
+        if rb is None:
+            st.warning("Not enough history to build a rebalance plan.")
+        else:
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("Simulated NAV", f"${rb['nav']:,.0f}")
+            r2.metric("Max drift", f"{rb['max_drift']:.1%}")
+            r3.metric("Turnover", f"{rb['turnover_pct']:.1%}")
+            r4.metric("Est. cost", f"${rb['est_cost']:,.2f}")
+            plan_view = rb["plan"].copy()
+            if not show_holds:
+                plan_view = plan_view[plan_view["Action"] != "Hold"]
+            if plan_view.empty:
+                st.success("No simulated buys or sells. Everything is Hold.")
+            else:
+                st.dataframe(plan_view.style.format({
+                    "Target %": "{:.1f}%", "Current %": "{:.1f}%", "Drift pts": "{:+.2f}",
+                    "Trade shares": "{:.0f}", "Trade $": "${:+,.0f}",
+                }), use_container_width=True, hide_index=True)
     if rb is None:
         st.warning("Not enough history to build a rebalance plan.")
     else:
-        r1, r2, r3, r4 = st.columns(4)
-        r1.metric("Simulated NAV", f"${rb['nav']:,.0f}")
-        r2.metric("Max drift", f"{rb['max_drift']:.1%}")
-        r3.metric("Turnover", f"{rb['turnover_pct']:.1%}")
-        r4.metric("Est. cost", f"${rb['est_cost']:,.2f}")
-        plan_view = rb["plan"].copy()
-        if not show_holds:
-            plan_view = plan_view[plan_view["Action"] != "Hold"]
-        if plan_view.empty:
-            st.success("No simulated buys or sells. Everything is Hold.")
-        else:
-            st.dataframe(plan_view.style.format({
-                "Target %": "{:.1f}%", "Current %": "{:.1f}%", "Drift pts": "{:+.2f}",
-                "Trade shares": "{:.0f}", "Trade $": "${:+,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-        st.markdown("**Suggested tickets (not sent)**")
-        raw_tickets = rb["plan"][rb["plan"]["Action"] != "Hold"].copy()
+        st.markdown("**AI tickets (paper book, not sent)**")
         book_now = paper_book(
             weights, prices, initial_capital, st.session_state.paper_ledger,
             seed_cost_px=st.session_state.get("paper_seed_cost") or None,
             seed_lots=st.session_state.get("paper_seed_lots") or None,
             seed_cash_locked=st.session_state.get("paper_seed_cash"),
         )
-        start_cash = float(book_now[1])
+        pos_now, start_cash, _, paper_nav_now = book_now[0], float(book_now[1]), book_now[2], float(book_now[3])
+        paper_plan = paper_plan_from_book(pos_now, paper_nav_now, weights, last_px, threshold=threshold_pct)
+        raw_tickets = paper_plan[paper_plan["Action"] != "Hold"].copy() if not paper_plan.empty else paper_plan
         tickets, skipped, leftover_after = affordable_tickets(raw_tickets, last_px, start_cash)
         if stop_hit:
             st.caption("Paper stop-loss is ON. Record is blocked.")
         if raw_tickets.empty:
-            st.caption("No paper tickets.")
+            drift_bit = ""
+            if paper_plan is not None and not getattr(paper_plan, "empty", True) and "Drift pts" in paper_plan.columns:
+                top = paper_plan.iloc[paper_plan["Drift pts"].abs().idxmax()]
+                drift_bit = " Largest paper drift is {0} at {1:+.1f} points.".format(
+                    str(top["Ticker"]), float(top["Drift pts"])
+                )
+            hold_line = (
+                "Hold as of {0}. Drift inside {1:.0f} percent threshold.{2} No tickets.".format(
+                    last_close_label(prices), threshold_pct * 100.0, drift_bit
+                )
+            )
+            st.info(
+                "AI decision: Hold as of {0}. Paper-book drift is inside the {1:.0f} percent threshold.{2} "
+                "No tickets. Simulation only. Not sent.".format(last_close_label(prices), threshold_pct * 100.0, drift_bit)
+            )
+            record_paper_decision(hold_line)
         else:
             st.caption(
-                "Sells first, then buys the leftover cash can pay at last close. "
-                "Dropped buys stay off the Record pack. Simulation only."
+                "Tickets are vs your paper lots, not the simulated planner NAV. "
+                "Sells first, then buys leftover cash can pay. Simulation only."
             )
             blotter = tickets[["Ticker", "Action", "Trade shares", "Trade $"]].rename(
                 columns={"Trade shares": "Shares", "Trade $": "Notional $"}
@@ -1023,27 +1206,49 @@ with tab5:
                 blotter["Status"] = "HALTED — paper stop" if stop_hit else "PAPER — not sent"
                 st.dataframe(blotter.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
                              use_container_width=True, hide_index=True)
+                if not skipped.empty:
+                    skip_view = skipped[["Ticker", "Action", "Trade shares", "Trade $"]].rename(
+                        columns={"Trade shares": "Shares", "Trade $": "Notional $"}
+                    )
+                    skip_view.insert(0, "Side", skip_view["Action"].str.split().str[0])
+                    skip_view["Status"] = "SKIPPED — cannot pay"
+                    st.caption("Dropped (leftover cash cannot pay these buys):")
+                    st.dataframe(skip_view.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
+                                 use_container_width=True, hide_index=True)
             else:
-                st.caption("No affordable tickets after cash check.")
-            if not skipped.empty:
-                skip_view = skipped[["Ticker", "Action", "Trade shares", "Trade $"]].rename(
-                    columns={"Trade shares": "Shares", "Trade $": "Notional $"}
-                )
-                skip_view.insert(0, "Side", skip_view["Action"].str.split().str[0])
-                skip_view["Status"] = "SKIPPED — cannot pay"
-                st.caption("Dropped (leftover cash cannot pay these buys):")
-                st.dataframe(skip_view.style.format({"Shares": "{:.0f}", "Notional $": "${:+,.0f}"}),
-                             use_container_width=True, hide_index=True)
+                st.caption("No affordable tickets. Why-box below is the full list. Simulation only.")
             why = []
             if not tickets.empty:
                 for _, row in tickets.iterrows():
                     why.append(explain_ticket(row, "keep", risk_level))
             if not skipped.empty:
+                has_keep = not tickets.empty
                 for _, row in skipped.iterrows():
-                    why.append(explain_ticket(row, "skip", risk_level))
+                    why.append(explain_ticket(row, "skip", risk_level, has_keep=has_keep))
             if why:
                 st.markdown("**Why these tickets (simulation)**")
                 st.info('\n\n'.join("- " + line for line in why))
+            n_keep = 0 if tickets is None or tickets.empty else int(len(tickets))
+            n_skip = 0 if skipped is None or skipped.empty else int(len(skipped))
+            record_paper_decision(
+                "Tickets: {0} affordable, {1} skipped. Paper-only. Not sent.".format(n_keep, n_skip)
+            )
+
+        hist = list(st.session_state.get("paper_decisions") or [])
+        if hist:
+            st.markdown("**AI decision history (simulation)**")
+            lines = ["{0} — {1}".format(h.get("date") or "—", h.get("line") or "") for h in hist[-10:]]
+            st.caption("Newest last. Stored with the paper book backup. Simulation only.")
+            st.info("\n\n".join("- " + x for x in lines))
+        tight = paper_plan_from_book(pos_now, paper_nav_now, weights, last_px, threshold=0.01)
+        n_tight = 0 if tight is None or tight.empty else int((tight["Action"] != "Hold").sum())
+        n_now = 0 if raw_tickets is None or raw_tickets.empty else int(len(raw_tickets))
+        st.caption(
+            "Threshold preview as of {0}: at 1 percent the AI would list {1} paper tickets. "
+            "At your {2:.0f} percent setting it lists {3}. Simulation only. Not sent.".format(
+                last_close_label(prices), n_tight, threshold_pct * 100.0, n_now
+            )
+        )
 
         has_recorded = any(r.get("Status") == "RECORDED — paper" for r in st.session_state.paper_ledger)
         pack_on_ledger = pack_already_on_ledger(tickets, st.session_state.paper_ledger)
@@ -1116,6 +1321,23 @@ with tab5:
             else:
                 st.warning("No saved paper book on this Space yet. Record and Fill first.")
             st.rerun()
+        st.caption("A Files rebuild wipes the Space disk. Download a backup first, then upload it here after rebuild.")
+        up_col, load_col = st.columns([3, 1])
+        with up_col:
+            up_file = st.file_uploader("Upload paper book backup", type=["json"], key="paper_json_up")
+        with load_col:
+            load_up = st.button("Load uploaded backup")
+        if load_up:
+            if up_file is None:
+                st.warning("Choose a backup JSON first. Use Download paper book backup.")
+            else:
+                parsed = parse_paper_state(up_file.getvalue())
+                if apply_paper_state(parsed):
+                    save_paper_state()
+                    st.success("Loaded paper book from backup file. Simulation only.")
+                    st.rerun()
+                else:
+                    st.warning("That file is not a paper book backup.")
 
     st.markdown("**Paper ledger**")
     if not st.session_state.paper_ledger:
@@ -1185,9 +1407,22 @@ with tab5:
     if (not pos_df.empty) and ("Paper %" in pos_df.columns) and pos_df["Paper %"].notna().any():
         top_row = pos_df.loc[pos_df["Paper %"].idxmax()]
         top_txt = "{} at {:.1f} percent of paper NAV".format(top_row["Ticker"], float(top_row["Paper %"]))
+    snap_ai = "AI decision Hold."
+    snap_plan = paper_plan_from_book(pos_df, paper_nav, weights, last_px, threshold=threshold_pct)
+    if snap_plan is not None and not getattr(snap_plan, "empty", True) and "Drift pts" in snap_plan.columns:
+        top_d = snap_plan.iloc[snap_plan["Drift pts"].abs().idxmax()]
+        raw_n = int((snap_plan["Action"] != "Hold").sum()) if "Action" in snap_plan.columns else 0
+        if raw_n == 0:
+            snap_ai = "AI decision Hold as of {0}. Largest drift {1} {2:+.1f} pts.".format(
+                last_close_label(prices), str(top_d["Ticker"]), float(top_d["Drift pts"])
+            )
+        else:
+            snap_ai = "AI has {0} paper tickets as of {1}. Largest drift {2} {3:+.1f} pts.".format(
+                raw_n, last_close_label(prices), str(top_d["Ticker"]), float(top_d["Drift pts"])
+            )
     st.info(
-        "Daily snapshot: paper cash {:,.0f} dollars. Unrealized {}. Largest name {}. Simulation only.".format(
-            show_cash, unreal_txt, top_txt
+        "Daily snapshot: paper cash {0:,.0f} dollars. Unrealized {1}. Largest name {2}. {3} Simulation only.".format(
+            show_cash, unreal_txt, top_txt, snap_ai
         )
     )
     if pos_df.empty:
@@ -1259,6 +1494,15 @@ with tab5:
             file_name="paper_book_backup.json",
             mime="application/json",
         )
+    hist_df = pd.DataFrame(st.session_state.get("paper_decisions") or [])
+    if hist_df.empty:
+        hist_df = pd.DataFrame(columns=["date", "line"])
+    st.download_button(
+        "Download AI decision history (CSV)",
+        data=hist_df.to_csv(index=False).encode("utf-8"),
+        file_name="ai_decision_history.csv",
+        mime="text/csv",
+    )
     st.caption("Informational only. No trades are sent. Backup is a simulation file, not a broker account.")
 
 with st.expander("📊 Data & Model Info", expanded=False):
@@ -1266,4 +1510,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v1.89 • Daily snapshot • simulation only")
+st.caption("v2.06 • Threshold preview 1 percent vs current • simulation only")
