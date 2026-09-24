@@ -6,6 +6,7 @@ import yfinance as yf
 from pypfopt import EfficientFrontier, risk_models, expected_returns, objective_functions
 from pypfopt.discrete_allocation import DiscreteAllocation, get_latest_prices
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import plotly.graph_objects as go
 import warnings
@@ -14,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.06", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.06")
+st.set_page_config(page_title="AI Portfolio Manager v2.10", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.10")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -55,6 +56,8 @@ if "paper_seed_cash" not in st.session_state:
     st.session_state.paper_seed_cash = None
 if "paper_decisions" not in st.session_state:
     st.session_state.paper_decisions = []
+if "paper_seed_asof" not in st.session_state:
+    st.session_state.paper_seed_asof = None
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -86,7 +89,7 @@ def paper_state_blob():
     lots = {str(k): int(v) for k, v in (st.session_state.get("paper_seed_lots") or {}).items()}
     seed_cash = _json_num(st.session_state.get("paper_seed_cash"))
     return {
-        "version": 3,
+        "version": 4,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "paper_ledger": ledger,
         "paper_ticket_seq": int(st.session_state.get("paper_ticket_seq") or 1),
@@ -94,6 +97,7 @@ def paper_state_blob():
         "paper_cost_fp": st.session_state.get("paper_cost_fp"),
         "paper_seed_lots": lots,
         "paper_seed_cash": seed_cash,
+        "paper_seed_asof": st.session_state.get("paper_seed_asof"),
         "paper_decisions": list(st.session_state.get("paper_decisions") or []),
     }
 
@@ -156,7 +160,9 @@ def parse_paper_state(raw):
         line = str(row.get("line") or "")
         if day or line:
             decisions.append({"date": day, "line": line})
-    return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions
+    asof = data.get("paper_seed_asof")
+    asof = str(asof) if asof else None
+    return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions, asof
 
 
 def apply_paper_state(parsed):
@@ -169,6 +175,7 @@ def apply_paper_state(parsed):
     lots = parsed[4] if len(parsed) > 4 else {}
     seed_cash = parsed[5] if len(parsed) > 5 else None
     decisions = parsed[6] if len(parsed) > 6 else []
+    asof = parsed[7] if len(parsed) > 7 else None
     st.session_state.paper_ledger = ledger
     st.session_state.paper_ticket_seq = seq
     if cost:
@@ -181,7 +188,20 @@ def apply_paper_state(parsed):
         st.session_state.paper_seed_cash = seed_cash
     if decisions:
         st.session_state.paper_decisions = decisions
+    if asof:
+        st.session_state.paper_seed_asof = asof
     return True
+
+
+
+def _norm_fp(fp):
+    if fp is None:
+        return None
+    if isinstance(fp, list):
+        return tuple(_norm_fp(x) if isinstance(x, (list, tuple)) else x for x in fp)
+    if isinstance(fp, tuple):
+        return tuple(_norm_fp(x) if isinstance(x, (list, tuple)) else x for x in fp)
+    return fp
 
 
 def load_paper_state_from_disk():
@@ -605,11 +625,23 @@ def last_close_label(price_df):
         return "unknown"
 
 
+
+def pacific_now():
+    try:
+        return datetime.now(ZoneInfo("America/Los_Angeles"))
+    except Exception:
+        return datetime.now()
+
+
+def pacific_today():
+    return pacific_now().strftime("%Y-%m-%d")
+
+
 def record_paper_decision(line):
     text = str(line or "").strip()
     if not text:
         return False
-    day = datetime.now().strftime("%Y-%m-%d")
+    day = pacific_today()
     hist = list(st.session_state.get("paper_decisions") or [])
     entry = {"date": day, "line": text}
     if hist and hist[-1].get("date") == day:
@@ -1361,18 +1393,44 @@ with tab5:
         override_fp,
     )
     last_px_now = prices.iloc[-1].astype(float)
-    if st.session_state.paper_cost_fp != cost_fp or not st.session_state.get("paper_seed_lots"):
+    if not st.session_state.get("paper_seed_lots"):
+        parsed_lock = load_paper_state_from_disk()
+        if parsed_lock:
+            apply_paper_state(parsed_lock)
+    fp_now = _norm_fp(cost_fp)
+    fp_saved = _norm_fp(st.session_state.get("paper_cost_fp"))
+    have_lots = bool(st.session_state.get("paper_seed_lots"))
+    have_cost = bool(st.session_state.get("paper_seed_cost"))
+    setup_changed = fp_saved is not None and fp_saved != fp_now
+    first_book = (not have_lots) and (fp_saved is None)
+    if setup_changed or first_book:
         fresh_seed, fresh_cash = seed_target_lots(weights, prices, initial_capital)
         st.session_state.paper_seed_lots = dict(fresh_seed)
         st.session_state.paper_seed_cash = float(fresh_cash)
-        if st.session_state.paper_cost_fp != cost_fp or not st.session_state.get("paper_seed_cost"):
-            st.session_state.paper_seed_cost = {
-                str(t): float(last_px_now[t])
-                for t in prices.columns
-                if t in last_px_now.index and np.isfinite(last_px_now[t])
-            }
+        st.session_state.paper_seed_cost = {
+            str(t): float(last_px_now[t])
+            for t in prices.columns
+            if t in last_px_now.index and np.isfinite(last_px_now[t])
+        }
         st.session_state.paper_cost_fp = cost_fp
+        st.session_state.paper_seed_asof = last_close_label(prices)
         save_paper_state()
+        st.caption(
+            "Seed rebuilt as of {}. Setup changed or no saved book. Simulation only.".format(
+                st.session_state.paper_seed_asof
+            )
+        )
+    else:
+        if fp_saved is None:
+            st.session_state.paper_cost_fp = cost_fp
+        if not st.session_state.get("paper_seed_asof"):
+            st.session_state.paper_seed_asof = last_close_label(prices)
+        save_paper_state()
+        st.caption(
+            "Seed lock held. Cost locked as of {}. Last close marks P and L. It does not mint new lots. Simulation only.".format(
+                st.session_state.get("paper_seed_asof") or "—"
+            )
+        )
     pos_df, paper_cash, paper_mv, paper_nav, paper_unreal, paper_realized = paper_book(
         weights, prices, initial_capital, st.session_state.paper_ledger,
         seed_cost_px=st.session_state.paper_seed_cost,
@@ -1420,9 +1478,12 @@ with tab5:
             snap_ai = "AI has {0} paper tickets as of {1}. Largest drift {2} {3:+.1f} pts.".format(
                 raw_n, last_close_label(prices), str(top_d["Ticker"]), float(top_d["Drift pts"])
             )
+    lock_day = st.session_state.get("paper_seed_asof") or "—"
+    tape_day = last_close_label(prices)
+    dates_bit = "Cost locked as of {0}. Tape {1}.".format(lock_day, tape_day)
     st.info(
-        "Daily snapshot: paper cash {0:,.0f} dollars. Unrealized {1}. Largest name {2}. {3} Simulation only.".format(
-            show_cash, unreal_txt, top_txt, snap_ai
+        "Daily snapshot: paper cash {0:,.0f} dollars. Unrealized {1}. Largest name {2}. {3} {4} Simulation only.".format(
+            show_cash, unreal_txt, top_txt, snap_ai, dates_bit
         )
     )
     if pos_df.empty:
@@ -1510,4 +1571,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.06 • Threshold preview 1 percent vs current • simulation only")
+st.caption("v2.10 • Snapshot compares cost lock vs tape • simulation only")
