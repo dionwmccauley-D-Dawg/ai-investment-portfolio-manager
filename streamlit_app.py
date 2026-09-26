@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.10", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.10")
+st.set_page_config(page_title="AI Portfolio Manager v2.13", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.13")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -218,6 +218,37 @@ L2_GAMMA = 0.5
 BND_BOUNDS = {"Low": (0.40, 0.80), "Medium": (0.15, 0.40), "High": (0.00, 0.15)}
 OTHER_BOUNDS = {"Low": (0.00, 0.30), "Medium": (0.00, 0.40), "High": (0.00, 0.55)}
 CONC_WARN = 0.35
+
+PINNED_SEED_TICKERS = ("AAPL", "MSFT", "JPM", "V", "KO", "BND")
+PINNED_SEED_LOTS = {"AAPL": 21, "MSFT": 15, "JPM": 21, "V": 20, "KO": 83, "BND": 194}
+PINNED_SEED_COST = {
+    "AAPL": 337.02, "MSFT": 500.59, "JPM": 337.53,
+    "V": 361.52, "KO": 88.09, "BND": 70.81,
+}
+PINNED_SEED_CASH = 47.0
+PINNED_SEED_ASOF = "2026-09-23"
+PINNED_SEED_CAPITAL = 50000.0
+PINNED_SEED_RISK = "Medium"
+
+
+def pin_applies(risk, esg, use_override, capital, ticker_list):
+    if use_override or bool(esg):
+        return False
+    if str(risk) != PINNED_SEED_RISK:
+        return False
+    if abs(float(capital) - PINNED_SEED_CAPITAL) > 0.5:
+        return False
+    got = tuple(str(t).upper() for t in ticker_list)
+    return got == PINNED_SEED_TICKERS
+
+
+def apply_pinned_seed():
+    st.session_state.paper_seed_lots = dict(PINNED_SEED_LOTS)
+    st.session_state.paper_seed_cost = dict(PINNED_SEED_COST)
+    st.session_state.paper_seed_cash = float(PINNED_SEED_CASH)
+    st.session_state.paper_seed_asof = PINNED_SEED_ASOF
+
+
 
 if not st.session_state.paper_state_loaded:
     parsed = load_paper_state_from_disk()
@@ -920,6 +951,12 @@ S.values[np.diag_indices_from(S)] += 1e-6
 target_vol = VOL_TARGETS[risk_level]
 model_weights, opt_method = optimize_weights(mu, S, list(prices.columns), risk_level)
 
+if pin_applies(
+    risk_level, esg_toggle, bool(st.session_state.get("use_override")),
+    initial_capital, tickers,
+):
+    apply_pinned_seed()
+
 with tab1:
     st.subheader("Optimized Portfolio")
     st.markdown("Risk sets a BND sleeve, then the optimizer fills the rest. Simulation only.")
@@ -1215,14 +1252,21 @@ with tab5:
                 drift_bit = " Largest paper drift is {0} at {1:+.1f} points.".format(
                     str(top["Ticker"]), float(top["Drift pts"])
                 )
+            unreal_now = book_now[4] if len(book_now) > 4 else None
+            if unreal_now is not None and np.isfinite(unreal_now):
+                mark_bit = " Paper Unreal {0:+,.0f} dollars vs pinned cost.".format(float(unreal_now))
+            else:
+                mark_bit = ""
             hold_line = (
-                "Hold as of {0}. Drift inside {1:.0f} percent threshold.{2} No tickets.".format(
-                    last_close_label(prices), threshold_pct * 100.0, drift_bit
+                "Hold as of {0}. Drift inside {1:.0f} percent threshold.{2}{3} No tickets.".format(
+                    last_close_label(prices), threshold_pct * 100.0, drift_bit, mark_bit
                 )
             )
             st.info(
-                "AI decision: Hold as of {0}. Paper-book drift is inside the {1:.0f} percent threshold.{2} "
-                "No tickets. Simulation only. Not sent.".format(last_close_label(prices), threshold_pct * 100.0, drift_bit)
+                "AI decision: Hold as of {0}. Paper-book drift is inside the {1:.0f} percent threshold.{2}{3} "
+                "No tickets. Simulation only. Not sent.".format(
+                    last_close_label(prices), threshold_pct * 100.0, drift_bit, mark_bit
+                )
             )
             record_paper_decision(hold_line)
         else:
@@ -1353,7 +1397,17 @@ with tab5:
             else:
                 st.warning("No saved paper book on this Space yet. Record and Fill first.")
             st.rerun()
-        st.caption("A Files rebuild wipes the Space disk. Download a backup first, then upload it here after rebuild.")
+        if pin_applies(
+            risk_level, esg_toggle, bool(st.session_state.get("use_override")),
+            initial_capital, tickers,
+        ):
+            st.caption(
+                "Pinned Medium seed lives in the app. Backup JSON is optional on this book. Simulation only."
+            )
+        else:
+            st.caption(
+                "This setup is not the pinned Medium book. A Files rebuild can wipe the Space disk. Simulation only."
+            )
         up_col, load_col = st.columns([3, 1])
         with up_col:
             up_file = st.file_uploader("Upload paper book backup", type=["json"], key="paper_json_up")
@@ -1393,44 +1447,58 @@ with tab5:
         override_fp,
     )
     last_px_now = prices.iloc[-1].astype(float)
-    if not st.session_state.get("paper_seed_lots"):
-        parsed_lock = load_paper_state_from_disk()
-        if parsed_lock:
-            apply_paper_state(parsed_lock)
-    fp_now = _norm_fp(cost_fp)
-    fp_saved = _norm_fp(st.session_state.get("paper_cost_fp"))
-    have_lots = bool(st.session_state.get("paper_seed_lots"))
-    have_cost = bool(st.session_state.get("paper_seed_cost"))
-    setup_changed = fp_saved is not None and fp_saved != fp_now
-    first_book = (not have_lots) and (fp_saved is None)
-    if setup_changed or first_book:
-        fresh_seed, fresh_cash = seed_target_lots(weights, prices, initial_capital)
-        st.session_state.paper_seed_lots = dict(fresh_seed)
-        st.session_state.paper_seed_cash = float(fresh_cash)
-        st.session_state.paper_seed_cost = {
-            str(t): float(last_px_now[t])
-            for t in prices.columns
-            if t in last_px_now.index and np.isfinite(last_px_now[t])
-        }
+    use_pin = pin_applies(
+        risk_level, esg_toggle, bool(st.session_state.get("use_override")),
+        initial_capital, tickers,
+    )
+    if use_pin:
+        apply_pinned_seed()
         st.session_state.paper_cost_fp = cost_fp
-        st.session_state.paper_seed_asof = last_close_label(prices)
         save_paper_state()
         st.caption(
-            "Seed rebuilt as of {}. Setup changed or no saved book. Simulation only.".format(
-                st.session_state.paper_seed_asof
+            "Pinned Medium simulation seed. Cost locked as of {}. "
+            "Last close marks P and L. Sleep cannot remint this book. Simulation only.".format(
+                PINNED_SEED_ASOF
             )
         )
     else:
-        if fp_saved is None:
+        if not st.session_state.get("paper_seed_lots"):
+            parsed_lock = load_paper_state_from_disk()
+            if parsed_lock:
+                apply_paper_state(parsed_lock)
+        fp_now = _norm_fp(cost_fp)
+        fp_saved = _norm_fp(st.session_state.get("paper_cost_fp"))
+        have_lots = bool(st.session_state.get("paper_seed_lots"))
+        setup_changed = fp_saved is not None and fp_saved != fp_now
+        first_book = (not have_lots) and (fp_saved is None)
+        if setup_changed or first_book:
+            fresh_seed, fresh_cash = seed_target_lots(weights, prices, initial_capital)
+            st.session_state.paper_seed_lots = dict(fresh_seed)
+            st.session_state.paper_seed_cash = float(fresh_cash)
+            st.session_state.paper_seed_cost = {
+                str(t): float(last_px_now[t])
+                for t in prices.columns
+                if t in last_px_now.index and np.isfinite(last_px_now[t])
+            }
             st.session_state.paper_cost_fp = cost_fp
-        if not st.session_state.get("paper_seed_asof"):
             st.session_state.paper_seed_asof = last_close_label(prices)
-        save_paper_state()
-        st.caption(
-            "Seed lock held. Cost locked as of {}. Last close marks P and L. It does not mint new lots. Simulation only.".format(
-                st.session_state.get("paper_seed_asof") or "—"
+            save_paper_state()
+            st.caption(
+                "Seed rebuilt as of {}. Setup is not the pinned Medium book. Simulation only.".format(
+                    st.session_state.paper_seed_asof
+                )
             )
-        )
+        else:
+            if fp_saved is None:
+                st.session_state.paper_cost_fp = cost_fp
+            if not st.session_state.get("paper_seed_asof"):
+                st.session_state.paper_seed_asof = last_close_label(prices)
+            save_paper_state()
+            st.caption(
+                "Seed lock held. Cost locked as of {}. Last close marks P and L. Simulation only.".format(
+                    st.session_state.get("paper_seed_asof") or "—"
+                )
+            )
     pos_df, paper_cash, paper_mv, paper_nav, paper_unreal, paper_realized = paper_book(
         weights, prices, initial_capital, st.session_state.paper_ledger,
         seed_cost_px=st.session_state.paper_seed_cost,
@@ -1571,4 +1639,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.10 • Snapshot compares cost lock vs tape • simulation only")
+st.caption("v2.13 • Pinned book does not need backup ritual • simulation only")
