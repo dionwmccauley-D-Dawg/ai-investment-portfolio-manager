@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.13", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.13")
+st.set_page_config(page_title="AI Portfolio Manager v2.15", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.15")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -649,6 +649,41 @@ def paper_plan_from_book(pos_df, paper_nav, weight_map, last_px, threshold=None)
 
 
 
+
+
+def unreal_bit_from_book(book):
+    if not book or len(book) < 5:
+        return ""
+    u = book[4]
+    if u is None or not np.isfinite(u):
+        return ""
+    return " Paper Unreal {0:+,.0f} dollars vs pinned cost.".format(float(u))
+
+
+def window_pct(series, start_day, end_day):
+    if series is None or getattr(series, "empty", True):
+        return None
+    try:
+        s = pd.to_numeric(series, errors="coerce").dropna()
+        if s.empty:
+            return None
+        idx = pd.to_datetime(s.index)
+        s = pd.Series(s.values, index=idx).sort_index()
+        start = pd.Timestamp(start_day)
+        end = pd.Timestamp(end_day)
+        before = s[s.index <= start]
+        after = s[s.index <= end]
+        if before.empty or after.empty:
+            return None
+        a = float(before.iloc[-1])
+        b = float(after.iloc[-1])
+        if a == 0 or not np.isfinite(a) or not np.isfinite(b):
+            return None
+        return (b / a) - 1.0
+    except Exception:
+        return None
+
+
 def last_close_label(price_df):
     try:
         return pd.Timestamp(price_df.index[-1]).strftime("%Y-%m-%d")
@@ -1007,8 +1042,9 @@ with tab1:
             if n_act == 0:
                 st.success(
                     "AI decision: Hold as of {0}. Paper drift inside the {1:.0f} percent threshold. "
-                    "Largest drift {2} {3:+.1f} points. Monitoring has tickets and history. Simulation only.".format(
-                        last_close_label(prices), threshold_pct * 100.0, str(top_b["Ticker"]), float(top_b["Drift pts"])
+                    "Largest drift {2} {3:+.1f} points.{4} Monitoring has tickets and history. Simulation only.".format(
+                        last_close_label(prices), threshold_pct * 100.0, str(top_b["Ticker"]),
+                        float(top_b["Drift pts"]), unreal_bit_from_book(book_b)
                     )
                 )
             else:
@@ -1110,8 +1146,9 @@ with tab4:
             if n_act == 0:
                 st.success(
                     "AI decision: Hold as of {0}. Paper drift inside the {1:.0f} percent threshold. "
-                    "Largest drift {2} {3:+.1f} points. Tape below is prices only. Simulation only.".format(
-                        last_close_label(prices), threshold_pct * 100.0, str(top_i["Ticker"]), float(top_i["Drift pts"])
+                    "Largest drift {2} {3:+.1f} points.{4} Tape below is prices only. Simulation only.".format(
+                        last_close_label(prices), threshold_pct * 100.0, str(top_i["Ticker"]),
+                        float(top_i["Drift pts"]), unreal_bit_from_book(book_i)
                     )
                 )
             else:
@@ -1549,9 +1586,20 @@ with tab5:
     lock_day = st.session_state.get("paper_seed_asof") or "—"
     tape_day = last_close_label(prices)
     dates_bit = "Cost locked as of {0}. Tape {1}.".format(lock_day, tape_day)
+    vs_sp = ""
+    if lock_day and lock_day != "—" and tape_day and tape_day != "unknown":
+        sp_pct = window_pct(benchmark, lock_day, tape_day)
+        book_pct = None
+        cost_nav = float(paper_nav) - float(paper_unreal) if np.isfinite(paper_nav) and np.isfinite(paper_unreal) else None
+        if cost_nav is not None and cost_nav > 0 and np.isfinite(paper_unreal):
+            book_pct = float(paper_unreal) / cost_nav
+        if sp_pct is not None and book_pct is not None:
+            vs_sp = " Book {0:+.2f} percent vs S&P {1:+.2f} percent since pin. ".format(
+                book_pct * 100.0, sp_pct * 100.0
+            )
     st.info(
-        "Daily snapshot: paper cash {0:,.0f} dollars. Unrealized {1}. Largest name {2}. {3} {4} Simulation only.".format(
-            show_cash, unreal_txt, top_txt, snap_ai, dates_bit
+        "Daily snapshot: paper cash {0:,.0f} dollars. Unrealized {1}. Largest name {2}. {3} {4}{5}Simulation only.".format(
+            show_cash, unreal_txt, top_txt, snap_ai, dates_bit, vs_sp
         )
     )
     if pos_df.empty:
@@ -1639,4 +1687,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.13 • Pinned book does not need backup ritual • simulation only")
+st.caption("v2.15 • Hold names Unreal on Build and Live Insights • simulation only")
