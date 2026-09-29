@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.15", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.15")
+st.set_page_config(page_title="AI Portfolio Manager v2.16", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.16")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -649,6 +649,26 @@ def paper_plan_from_book(pos_df, paper_nav, weight_map, last_px, threshold=None)
 
 
 
+
+
+
+def direction_lab(price_s, lookback=60):
+    s = pd.to_numeric(price_s, errors="coerce").dropna()
+    if len(s) < 10:
+        return None
+    r = s.pct_change().dropna()
+    r = r.iloc[-int(lookback):]
+    if len(r) < 8:
+        return None
+    pred = np.sign(r.shift(1))
+    actual = np.sign(r)
+    ok = (pred != 0) & (actual != 0)
+    if int(ok.sum()) < 5:
+        return None
+    hits = float((pred[ok] == actual[ok]).mean())
+    nxt = float(np.sign(r.iloc[-1]))
+    last_ret = float(r.iloc[-1])
+    return hits, nxt, last_ret, int(ok.sum())
 
 
 def unreal_bit_from_book(book):
@@ -1347,6 +1367,26 @@ with tab5:
                 "Tickets: {0} affordable, {1} skipped. Paper-only. Not sent.".format(n_keep, n_skip)
             )
 
+
+        with st.expander("Next-day direction lab (MSFT) — does not list tickets", expanded=False):
+            st.caption(
+                "Naive rule: last close direction is the guess for the next session. "
+                "Hit rate is in-sample on the last 60 days. Lab only. It does not create tickets or change Hold."
+            )
+            lab_name = "MSFT" if "MSFT" in prices.columns else str(prices.columns[0])
+            lab = direction_lab(prices[lab_name])
+            if lab is None:
+                st.caption("Not enough history for the direction lab.")
+            else:
+                hits, nxt, last_ret, n_ok = lab
+                guess = "up" if nxt > 0 else ("down" if nxt < 0 else "flat")
+                st.write(
+                    "{0}: last session {1:+.2f} percent. Lab guess for next session: **{2}**. "
+                    "Hit rate over {3} days: **{4:.0f} percent**. Simulation only. Not a ticket.".format(
+                        lab_name, last_ret * 100.0, guess, n_ok, hits * 100.0
+                    )
+                )
+
         hist = list(st.session_state.get("paper_decisions") or [])
         if hist:
             st.markdown("**AI decision history (simulation)**")
@@ -1687,4 +1727,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.15 • Hold names Unreal on Build and Live Insights • simulation only")
+st.caption("v2.16 • MSFT next-day direction lab • simulation only")
