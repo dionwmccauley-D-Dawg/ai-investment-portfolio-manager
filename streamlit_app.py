@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.27", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.27")
+st.set_page_config(page_title="AI Portfolio Manager v2.28", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.28")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -179,7 +179,7 @@ def parse_paper_state(raw):
     return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions, asof, grades, oos_log
 
 
-def apply_paper_state(parsed):
+def apply_paper_state(parsed, replace_all=False, protect_pin=False):
     if not parsed:
         return False
     ledger = parsed[0]
@@ -194,21 +194,22 @@ def apply_paper_state(parsed):
     oos_log = parsed[9] if len(parsed) > 9 else []
     st.session_state.paper_ledger = ledger
     st.session_state.paper_ticket_seq = seq
-    if cost:
-        st.session_state.paper_seed_cost = cost
-    if fp is not None:
-        st.session_state.paper_cost_fp = fp
-    if lots:
-        st.session_state.paper_seed_lots = lots
-    if seed_cash is not None:
-        st.session_state.paper_seed_cash = seed_cash
-    if decisions:
+    if not protect_pin:
+        if cost:
+            st.session_state.paper_seed_cost = cost
+        if fp is not None:
+            st.session_state.paper_cost_fp = fp
+        if lots:
+            st.session_state.paper_seed_lots = lots
+        if seed_cash is not None:
+            st.session_state.paper_seed_cash = seed_cash
+        if asof:
+            st.session_state.paper_seed_asof = asof
+    if decisions or replace_all:
         st.session_state.paper_decisions = decisions
-    if asof:
-        st.session_state.paper_seed_asof = asof
-    if grades:
+    if grades or replace_all:
         st.session_state.paper_lab_grades = grades
-    if oos_log:
+    if oos_log or replace_all:
         st.session_state.paper_oos_log = oos_log
     return True
 
@@ -231,6 +232,108 @@ def load_paper_state_from_disk():
         return parse_paper_state(PAPER_STATE_PATH.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+PAPER_BACKUP_SIGNAL_KEYS = (
+    "paper_ledger", "paper_decisions", "paper_lab_grades",
+    "paper_oos_log", "paper_seed_lots", "paper_ticket_seq",
+)
+PAPER_BACKUP_LIST_KEYS = (
+    "paper_ledger", "paper_decisions", "paper_lab_grades", "paper_oos_log",
+)
+PAPER_BACKUP_DICT_KEYS = ("paper_seed_cost", "paper_seed_lots")
+
+
+def load_backup_saved_at():
+    try:
+        if not PAPER_STATE_PATH.exists():
+            return None
+        data = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            ts = data.get("saved_at")
+            if ts:
+                return str(ts)
+    except Exception:
+        return None
+    return None
+
+
+def backup_counts(data):
+    data = data or {}
+    ledger = data.get("paper_ledger") or []
+    decisions = data.get("paper_decisions") or []
+    grades = data.get("paper_lab_grades") or []
+    oos = data.get("paper_oos_log") or []
+    graded = [e for e in oos if isinstance(e, dict) and e.get("hit") in ("H", "M")]
+    lots = data.get("paper_seed_lots") or {}
+    if isinstance(lots, dict) and lots:
+        lots_txt = ", ".join("{0} {1}".format(k, lots[k]) for k in lots)
+    else:
+        lots_txt = "—"
+    return {
+        "saved_at": str(data.get("saved_at") or "—"),
+        "version": data.get("version", "—"),
+        "ledger_n": len(ledger) if isinstance(ledger, list) else 0,
+        "decisions_n": len(decisions) if isinstance(decisions, list) else 0,
+        "grades_n": len(grades) if isinstance(grades, list) else 0,
+        "oos_n": len(oos) if isinstance(oos, list) else 0,
+        "oos_graded_n": len(graded),
+        "lots_txt": lots_txt,
+        "seed_asof": str(data.get("paper_seed_asof") or "—"),
+        "seed_cash": data.get("paper_seed_cash"),
+        "ticket_seq": data.get("paper_ticket_seq"),
+    }
+
+
+def current_backup_snapshot():
+    blob = paper_state_blob()
+    disk_ts = load_backup_saved_at()
+    if disk_ts:
+        blob["saved_at"] = disk_ts
+    return blob
+
+
+def validate_paper_backup(raw):
+    errors = []
+    data = None
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            data = json.loads(raw.decode("utf-8"))
+        elif isinstance(raw, str):
+            data = json.loads(raw)
+        elif isinstance(raw, dict):
+            data = raw
+        else:
+            errors.append("File is not JSON text.")
+            return False, errors, None, None
+    except Exception:
+        return False, ["File is not valid JSON."], None, None
+    if not isinstance(data, dict):
+        return False, ["Backup must be a JSON object."], None, None
+    if not any(k in data for k in PAPER_BACKUP_SIGNAL_KEYS):
+        errors.append("This JSON is not a paper book backup (missing paper_ledger / history keys).")
+    for k in PAPER_BACKUP_LIST_KEYS:
+        if k in data and data[k] is not None and not isinstance(data[k], list):
+            errors.append("{0} must be a list.".format(k))
+    for k in PAPER_BACKUP_DICT_KEYS:
+        if k in data and data[k] is not None and not isinstance(data[k], dict):
+            errors.append("{0} must be an object.".format(k))
+    if "version" in data and data["version"] is not None:
+        try:
+            int(data["version"])
+        except (TypeError, ValueError):
+            errors.append("version must be a number.")
+    if "paper_ticket_seq" in data and data["paper_ticket_seq"] is not None:
+        try:
+            int(data["paper_ticket_seq"])
+        except (TypeError, ValueError):
+            errors.append("paper_ticket_seq must be a number.")
+    if errors:
+        return False, errors, data, None
+    parsed = parse_paper_state(data)
+    if parsed is None:
+        return False, ["Backup could not be parsed."], data, None
+    return True, [], data, parsed
 
 
 VOL_TARGETS = {"Low": 0.10, "Medium": 0.15, "High": 0.25}
@@ -284,7 +387,7 @@ def apply_pinned_seed():
 
 if not st.session_state.paper_state_loaded:
     parsed = load_paper_state_from_disk()
-    if parsed and parsed[0]:
+    if parsed:
         apply_paper_state(parsed)
     st.session_state.paper_state_loaded = True
 
@@ -315,6 +418,12 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
     st.caption("Low: 40–80% BND. High: BND cap 15%.")
+    _saved_at = load_backup_saved_at()
+    if _saved_at:
+        st.caption("Paper state last saved: {0}.".format(_saved_at))
+    else:
+        st.caption("No paper_state.json on this Space yet.")
+    st.caption("Download your backup after each Refresh. The Space disk is temporary and can wipe this file on restart.")
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "Build Portfolio", "Backtest", "Sensitivity Analysis", "Live Insights", "Monitoring & Safeguards"
@@ -2117,9 +2226,111 @@ with tab5:
     )
     st.caption("Informational only. No trades are sent. Backup is a simulation file, not a broker account.")
 
+with st.expander("Paper state backup — download after Refresh", expanded=False):
+    st.caption(
+        "Download your backup after each Refresh. paper_state.json lives on this Space's temporary disk "
+        "and can be wiped on restart. Restore never changes the pinned seed and never places tickets. "
+        "Simulation only."
+    )
+    cur = backup_counts(current_backup_snapshot())
+    disk_ts = load_backup_saved_at()
+    st.write("Last saved on this Space: **{0}**".format(disk_ts or "none yet"))
+    st.write(
+        "Current session: ledger {0}, decision history {1}, lab grades {2}, "
+        "OOS log {3} ({4} graded). Seed lots: {5}.".format(
+            cur["ledger_n"], cur["decisions_n"], cur["grades_n"],
+            cur["oos_n"], cur["oos_graded_n"], cur["lots_txt"],
+        )
+    )
+    st.download_button(
+        "Download paper_state backup (JSON)",
+        data=json.dumps(paper_state_blob(), default=list, indent=2).encode("utf-8"),
+        file_name="paper_state_backup_{0}.json".format(datetime.now().strftime("%Y-%m-%d")),
+        mime="application/json",
+        key="paper_backup_download",
+    )
+    up_backup = st.file_uploader(
+        "Upload a paper_state backup to restore",
+        type=["json"],
+        key="paper_backup_up",
+    )
+    if up_backup is not None:
+        ok, errors, data, parsed = validate_paper_backup(up_backup.getvalue())
+        if not ok:
+            for err in errors:
+                st.warning(err)
+        else:
+            inc = backup_counts(data)
+            st.markdown("**Preview — this will replace the current paper state**")
+            preview_df = pd.DataFrame({
+                "Field": [
+                    "Last saved",
+                    "Schema version",
+                    "Paper tickets (ledger)",
+                    "AI decision history",
+                    "Lab grades",
+                    "MSFT OOS log",
+                    "OOS graded",
+                    "Seed lots in file",
+                    "Seed as of in file",
+                ],
+                "Current": [
+                    cur["saved_at"],
+                    cur["version"],
+                    cur["ledger_n"],
+                    cur["decisions_n"],
+                    cur["grades_n"],
+                    cur["oos_n"],
+                    cur["oos_graded_n"],
+                    cur["lots_txt"],
+                    cur["seed_asof"],
+                ],
+                "Incoming backup": [
+                    inc["saved_at"],
+                    inc["version"],
+                    inc["ledger_n"],
+                    inc["decisions_n"],
+                    inc["grades_n"],
+                    inc["oos_n"],
+                    inc["oos_graded_n"],
+                    inc["lots_txt"],
+                    inc["seed_asof"],
+                ],
+            })
+            st.dataframe(preview_df, use_container_width=True, hide_index=True)
+            st.caption(
+                "The pinned seed (AAPL 21 / MSFT 15 / JPM 21 / V 20 / KO 83 / BND 194 as of 2026-09-23) "
+                "will be kept if this is still the Medium pin book. Restore does not create tickets. "
+                "Labs stay scored only. Simulation only."
+            )
+            confirm_restore = st.checkbox(
+                "I understand this will replace the current ledger, decision history, lab grades, and MSFT OOS log.",
+                key="paper_backup_confirm",
+            )
+            do_restore = st.button(
+                "Confirm restore",
+                type="primary",
+                disabled=(not confirm_restore),
+                key="paper_backup_restore_btn",
+            )
+            if do_restore and confirm_restore:
+                keep_pin = pin_applies(
+                    risk_level, esg_toggle, bool(st.session_state.get("use_override")),
+                    initial_capital, tickers,
+                )
+                apply_paper_state(parsed, replace_all=True, protect_pin=keep_pin)
+                if keep_pin:
+                    apply_pinned_seed()
+                save_paper_state()
+                st.success(
+                    "Restored paper state from backup. Pinned seed unchanged. "
+                    "No tickets were created. Simulation only."
+                )
+                st.rerun()
+
 with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Source: `{st.session_state.data_source}`")
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.27 • Phase 11 drift dry run • simulation only")
+st.caption("v2.28 • paper_state backup • simulation only")
