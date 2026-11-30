@@ -1,9 +1,8 @@
-streamlit==1.37.0
-yfinance
-pandas
-matplotlib
-scipy
-statsmodels
-statsmodels
-statsmodels
-statsmodels
+streamlit==1.41.0
+yfinance==0.2.61
+pandas>=2.2.3
+numpy>=2.1.0
+PyPortfolioOpt>=1.5.5
+pmdarima>=2.0.4
+plotly>=5.24.0
+joblib>=1.4.2

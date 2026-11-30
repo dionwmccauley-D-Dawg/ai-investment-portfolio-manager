@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.16", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.16")
+st.set_page_config(page_title="AI Portfolio Manager v2.27", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.27")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -58,6 +58,10 @@ if "paper_decisions" not in st.session_state:
     st.session_state.paper_decisions = []
 if "paper_seed_asof" not in st.session_state:
     st.session_state.paper_seed_asof = None
+if "paper_lab_grades" not in st.session_state:
+    st.session_state.paper_lab_grades = []
+if "paper_oos_log" not in st.session_state:
+    st.session_state.paper_oos_log = []
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -89,7 +93,7 @@ def paper_state_blob():
     lots = {str(k): int(v) for k, v in (st.session_state.get("paper_seed_lots") or {}).items()}
     seed_cash = _json_num(st.session_state.get("paper_seed_cash"))
     return {
-        "version": 4,
+        "version": 6,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "paper_ledger": ledger,
         "paper_ticket_seq": int(st.session_state.get("paper_ticket_seq") or 1),
@@ -99,6 +103,8 @@ def paper_state_blob():
         "paper_seed_cash": seed_cash,
         "paper_seed_asof": st.session_state.get("paper_seed_asof"),
         "paper_decisions": list(st.session_state.get("paper_decisions") or []),
+        "paper_lab_grades": list(st.session_state.get("paper_lab_grades") or []),
+        "paper_oos_log": list(st.session_state.get("paper_oos_log") or []),
     }
 
 
@@ -162,7 +168,15 @@ def parse_paper_state(raw):
             decisions.append({"date": day, "line": line})
     asof = data.get("paper_seed_asof")
     asof = str(asof) if asof else None
-    return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions, asof
+    grades = []
+    for row in data.get("paper_lab_grades") or []:
+        if isinstance(row, dict):
+            grades.append(row)
+    oos_log = []
+    for row in data.get("paper_oos_log") or []:
+        if isinstance(row, dict):
+            oos_log.append(row)
+    return ledger, max(seq, 1), cost, fp, lots, seed_cash, decisions, asof, grades, oos_log
 
 
 def apply_paper_state(parsed):
@@ -176,6 +190,8 @@ def apply_paper_state(parsed):
     seed_cash = parsed[5] if len(parsed) > 5 else None
     decisions = parsed[6] if len(parsed) > 6 else []
     asof = parsed[7] if len(parsed) > 7 else None
+    grades = parsed[8] if len(parsed) > 8 else []
+    oos_log = parsed[9] if len(parsed) > 9 else []
     st.session_state.paper_ledger = ledger
     st.session_state.paper_ticket_seq = seq
     if cost:
@@ -190,6 +206,10 @@ def apply_paper_state(parsed):
         st.session_state.paper_decisions = decisions
     if asof:
         st.session_state.paper_seed_asof = asof
+    if grades:
+        st.session_state.paper_lab_grades = grades
+    if oos_log:
+        st.session_state.paper_oos_log = oos_log
     return True
 
 
@@ -229,6 +249,18 @@ PINNED_SEED_CASH = 47.0
 PINNED_SEED_ASOF = "2026-09-23"
 PINNED_SEED_CAPITAL = 50000.0
 PINNED_SEED_RISK = "Medium"
+
+PINNED_LAB_ASOF = "2026-10-01"
+PINNED_LAB_GUESSES = {
+    "AAPL": "down", "MSFT": "down", "JPM": "up",
+    "V": "up", "KO": "up", "BND": "up",
+}
+PINNED_LAB_SCORE = [
+    {"Call": 1, "Guess as of": "2026-09-29", "Graded on": "2026-10-01", "Window": "two-session", "Hits": 3, "Misses": 3},
+    {"Call": 2, "Guess as of": "2026-10-01", "Graded on": "2026-10-02", "Window": "next session", "Hits": 1, "Misses": 5},
+]
+
+
 
 
 def pin_applies(risk, esg, use_override, capital, ticker_list):
@@ -652,7 +684,98 @@ def paper_plan_from_book(pos_df, paper_nav, weight_map, last_px, threshold=None)
 
 
 
+
+
+
+def next_session_day(price_df, start_day):
+    try:
+        idx = pd.to_datetime(price_df.index)
+        start = pd.Timestamp(start_day)
+        after = idx[idx.normalize() > start.normalize()]
+        if len(after) == 0:
+            return None
+        return pd.Timestamp(after.min()).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def session_move_sign(series, start_day, end_day):
+    if series is None:
+        return None
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    if s.empty:
+        return None
+    idx = pd.to_datetime(s.index)
+    s = pd.Series(s.values, index=idx).sort_index()
+    try:
+        start = pd.Timestamp(start_day)
+        end = pd.Timestamp(end_day)
+    except Exception:
+        return None
+    before = s[s.index <= start]
+    after = s[s.index <= end]
+    if before.empty or after.empty:
+        return None
+    a = float(before.iloc[-1]); b = float(after.iloc[-1])
+    if a == 0 or not np.isfinite(a) or not np.isfinite(b) or a == b:
+        return 0.0
+    return float(np.sign(b / a - 1.0))
+
+
+def hit_log_matrix(price_df, names, n=20):
+    cols = [c for c in names if c in price_df.columns]
+    if not cols:
+        return None
+    rets = price_df[cols].apply(pd.to_numeric, errors="coerce").pct_change()
+    pred = np.sign(rets.shift(1))
+    actual = np.sign(rets)
+    hit = (pred == actual) & (pred != 0) & (actual != 0)
+    hit = hit.dropna(how="all")
+    if hit.empty:
+        return None
+    tail = hit.iloc[-int(n):].copy()
+    out = tail.replace({True: "H", False: "M"})
+    out.index = pd.to_datetime(out.index).strftime("%Y-%m-%d")
+    out.index.name = "Session"
+    return out
+
+
 def direction_lab(price_s, lookback=60):
+    s = pd.to_numeric(price_s, errors="coerce").dropna()
+    if len(s) < 10:
+        return None
+    r = s.pct_change().dropna()
+    r = r.iloc[-int(lookback):]
+    if len(r) < 8:
+        return None
+    pred = np.sign(r.shift(1))
+    actual = np.sign(r)
+    ok = (pred != 0) & (actual != 0)
+    if int(ok.sum()) < 5:
+        return None
+    hits = float((pred[ok] == actual[ok]).mean())
+    nxt = float(np.sign(r.iloc[-1]))
+    last_ret = float(r.iloc[-1])
+    return hits, nxt, last_ret, int(ok.sum())
+
+
+def mean_reversion_lab(price_s, lookback=60, window=5):
+    s = pd.to_numeric(price_s, errors="coerce").dropna()
+    if len(s) < window + 10:
+        return None
+    r = s.pct_change().dropna()
+    trail = (1.0 + r).rolling(int(window)).apply(np.prod, raw=True) - 1.0
+    pred = -np.sign(trail.shift(1))
+    actual = np.sign(r)
+    frame = pd.DataFrame({"pred": pred, "actual": actual}).dropna()
+    frame = frame.iloc[-int(lookback):]
+    ok = (frame["pred"] != 0) & (frame["actual"] != 0)
+    if int(ok.sum()) < 5:
+        return None
+    hits = float((frame.loc[ok, "pred"] == frame.loc[ok, "actual"]).mean())
+    trail_now = float(trail.dropna().iloc[-1]) if not trail.dropna().empty else 0.0
+    nxt = -float(np.sign(trail_now))
+    return hits, nxt, trail_now, int(ok.sum())
     s = pd.to_numeric(price_s, errors="coerce").dropna()
     if len(s) < 10:
         return None
@@ -1367,25 +1490,297 @@ with tab5:
                 "Tickets: {0} affordable, {1} skipped. Paper-only. Not sent.".format(n_keep, n_skip)
             )
 
-
-        with st.expander("Next-day direction lab (MSFT) — does not list tickets", expanded=False):
+        with st.expander("Phase 11 drift dry run — still your click", expanded=True):
             st.caption(
-                "Naive rule: last close direction is the guess for the next session. "
-                "Hit rate is in-sample on the last 60 days. Lab only. It does not create tickets or change Hold."
+                "This is a dry run. A name past the 5 percent line would be a paper ticket. "
+                "Nothing is sent. Fill still needs your click. Simulation only."
             )
-            lab_name = "MSFT" if "MSFT" in prices.columns else str(prices.columns[0])
-            lab = direction_lab(prices[lab_name])
-            if lab is None:
-                st.caption("Not enough history for the direction lab.")
+            if raw_tickets is None or getattr(raw_tickets, "empty", True):
+                st.caption("No dry-run tickets. Nothing is past 5 percent. Hold stays Hold.")
             else:
+                dry_rows = []
+                for _, row in raw_tickets.iterrows():
+                    d = float(row["Drift pts"]) if "Drift pts" in row and np.isfinite(row["Drift pts"]) else np.nan
+                    side = "overweight" if (np.isfinite(d) and d > 0) else "underweight"
+                    dry_rows.append({
+                        "Ticker": str(row["Ticker"]),
+                        "Action": str(row["Action"]),
+                        "Drift pts": d,
+                        "Why": "{0} is {1} by {2:.1f} points. Past the Hold line. Dry run only. Still your click.".format(
+                            str(row["Ticker"]), side, abs(d) if np.isfinite(d) else 0.0
+                        ),
+                    })
+                dry_df = pd.DataFrame(dry_rows)
+                st.dataframe(
+                    dry_df.style.format({"Drift pts": "{:+.1f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.caption("Dry run only. Record and Fill are still below, and still your click. Not sent.")
+
+        with st.expander("Phase 8 watch list — not a ticket", expanded=True):
+            st.caption(
+                "A name past 3 points of drift, and still inside the 5 percent Hold line, is a watch. "
+                "Plain why only. No Record. No Fill. Hold stays Hold. Simulation only."
+            )
+            watches = []
+            if paper_plan is not None and not getattr(paper_plan, "empty", True) and "Drift pts" in paper_plan.columns:
+                for _, row in paper_plan.iterrows():
+                    d = float(row["Drift pts"]) if np.isfinite(row["Drift pts"]) else 0.0
+                    if 3.0 <= abs(d) < (threshold_pct * 100.0):
+                        side = "overweight" if d > 0 else "underweight"
+                        watches.append({
+                            "Ticker": str(row["Ticker"]),
+                            "Drift pts": d,
+                            "Why": "{0} is {1} by {2:.1f} points. Inside the Hold line. Watch only.".format(
+                                str(row["Ticker"]), side, abs(d)
+                            ),
+                        })
+            if not watches:
+                st.caption("No watches. Nothing is past 3 points and still inside 5. Not a ticket.")
+            else:
+                watch_df = pd.DataFrame(watches)
+                st.dataframe(
+                    watch_df.style.format({"Drift pts": "{:+.1f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.caption("Watch only. This does not list a ticket and does not change Hold.")
+
+        with st.expander("Phase 10 book stress — not a ticket", expanded=True):
+            st.caption(
+                "If a name drops 10 percent from the last close, Unreal is the mark vs pinned cost. "
+                "All-six is every name down 10 percent. No Record. No Fill. Hold stays Hold. Simulation only."
+            )
+            stress_rows = []
+            if pos_now is not None and not getattr(pos_now, "empty", True):
+                for _, row in pos_now.iterrows():
+                    sh = float(row.get("Net shares") or 0)
+                    avg = float(row.get("Avg cost") or np.nan)
+                    px = float(row.get("Last px") or np.nan)
+                    now_u = float(row.get("Unreal $") or np.nan)
+                    if not (sh and np.isfinite(avg) and np.isfinite(px)):
+                        continue
+                    stressed_px = px * 0.9
+                    stressed_u = (stressed_px - avg) * sh
+                    stress_rows.append({
+                        "Ticker": str(row["Ticker"]),
+                        "Last px": px,
+                        "Unreal now $": now_u,
+                        "Unreal if -10% $": stressed_u,
+                    })
+            if not stress_rows:
+                st.caption("Not enough book data for a stress. Not a ticket.")
+            else:
+                stress_df = pd.DataFrame(stress_rows)
+                st.dataframe(
+                    stress_df.style.format({
+                        "Last px": "${:,.2f}",
+                        "Unreal now $": "${:+,.0f}",
+                        "Unreal if -10% $": "${:+,.0f}",
+                    }),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                now_sum = float(stress_df["Unreal now $"].sum())
+                hit_sum = float(stress_df["Unreal if -10% $"].sum())
+                st.caption(
+                    "Book Unreal now {0:+,.0f} dollars. If all six drop 10 percent, Unreal is {1:+,.0f} dollars. "
+                    "Not a ticket. Simulation only.".format(now_sum, hit_sum)
+                )
+
+        with st.expander("Phase 7 direction scorecard — CLOSED, not a ticket", expanded=False):
+            st.caption(
+                "CLOSED. Naive last-close rule. Graded calls are 4 of 12. In-sample hit rate is a coin flip. "
+                "A new rule must beat 55 percent in-sample before it gets a graded call. This does not list tickets or change Hold."
+            )
+            names = [t for t in PINNED_SEED_TICKERS if t in prices.columns]
+            if not names:
+                names = [str(c) for c in prices.columns]
+            rows = []
+            for nm in names:
+                lab = direction_lab(prices[nm])
+                if lab is None:
+                    rows.append({"Ticker": nm, "Last session %": np.nan, "Next guess": "n/a", "Hit rate %": np.nan, "Days": 0})
+                    continue
                 hits, nxt, last_ret, n_ok = lab
                 guess = "up" if nxt > 0 else ("down" if nxt < 0 else "flat")
-                st.write(
-                    "{0}: last session {1:+.2f} percent. Lab guess for next session: **{2}**. "
-                    "Hit rate over {3} days: **{4:.0f} percent**. Simulation only. Not a ticket.".format(
-                        lab_name, last_ret * 100.0, guess, n_ok, hits * 100.0
+                rows.append({
+                    "Ticker": nm,
+                    "Last session %": last_ret * 100.0,
+                    "Next guess": guess,
+                    "Hit rate %": hits * 100.0,
+                    "Days": n_ok,
+                })
+            score = pd.DataFrame(rows)
+            if score.empty:
+                st.caption("Not enough history for the direction lab.")
+            else:
+                st.dataframe(
+                    score.style.format({"Last session %": "{:+.2f}", "Hit rate %": "{:.0f}", "Days": "{:.0f}"}, na_rep="n/a"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                good = score["Hit rate %"].dropna()
+                if len(good):
+                    st.caption(
+                        "Average hit rate {0:.0f} percent across {1} names. Coin flip is 50. Simulation only. Not a ticket.".format(
+                            float(good.mean()), int(len(good))
+                        )
+                    )
+                log = hit_log_matrix(prices, names, n=20)
+                if log is not None and not log.empty:
+                    st.caption("Last 20 sessions. H = hit, M = miss. Does not list tickets.")
+                    st.dataframe(log, use_container_width=True)
+                tape_day = last_close_label(prices)
+                pending_asof = PINNED_LAB_ASOF
+                next_day = next_session_day(prices, pending_asof)
+                guess_txt = ", ".join("{0} {1}".format(k, v) for k, v in PINNED_LAB_GUESSES.items())
+                score_df = pd.DataFrame(PINNED_LAB_SCORE)
+                hits = int(score_df["Hits"].sum()) if not score_df.empty else 0
+                misses = int(score_df["Misses"].sum()) if not score_df.empty else 0
+                calls = hits + misses
+                rate = (100.0 * hits / calls) if calls else 0.0
+                st.caption(
+                    "Running score: {0} hits of {1} graded calls ({2:.0f} percent). Coin flip is 50. Not a ticket.".format(
+                        hits, calls, rate
                     )
                 )
+                st.dataframe(score_df, use_container_width=True, hide_index=True)
+                if next_day and tape_day and tape_day != "unknown" and tape_day >= next_day:
+                    grade_rows = []
+                    for nm, guess in PINNED_LAB_GUESSES.items():
+                        if nm not in prices.columns:
+                            continue
+                        sig = session_move_sign(prices[nm], pending_asof, next_day)
+                        if sig is None:
+                            actual = "n/a"; hit = "n/a"
+                        elif sig > 0:
+                            actual = "up"; hit = "H" if guess == "up" else "M"
+                        elif sig < 0:
+                            actual = "down"; hit = "H" if guess == "down" else "M"
+                        else:
+                            actual = "flat"; hit = "M"
+                        grade_rows.append({
+                            "Guess as of": pending_asof,
+                            "Next session": next_day,
+                            "Ticker": nm,
+                            "Guess": guess,
+                            "Actual": actual,
+                            "Hit": hit,
+                        })
+                    if grade_rows:
+                        st.caption(
+                            "Pinned lab calls from {0}, graded on next session {1} only. Still not tickets.".format(
+                                pending_asof, next_day
+                            )
+                        )
+                        st.dataframe(pd.DataFrame(grade_rows), use_container_width=True, hide_index=True)
+                        st.session_state.paper_lab_grades = grade_rows
+                        save_paper_state()
+                else:
+                    st.caption(
+                        "Stored lab guesses as of {0}: {1}. They grade on the next session only. Not tickets.".format(
+                            pending_asof, guess_txt
+                        )
+                    )
+
+        with st.expander("MSFT direction OOS log — scored only", expanded=False):
+            st.caption(
+                "Continuous out-of-sample log for the naive momentum heuristic on MSFT. "
+                "Guess is stored on Refresh; graded only after the next session prints. "
+                "In-sample window rate is shown separately. Simulation only. Not a ticket."
+            )
+            if "MSFT" in prices.columns:
+                lab = direction_lab(prices["MSFT"])
+                if lab is not None:
+                    hits, nxt, last_ret, n_ok = lab
+                    current_guess = "up" if nxt > 0 else ("down" if nxt < 0 else "flat")
+                    tape_day = last_close_label(prices)
+                    log = list(st.session_state.get("paper_oos_log") or [])
+                    # Grade any ungraded prior entry
+                    for entry in log:
+                        if entry.get("ticker") == "MSFT" and not entry.get("graded_on") and entry.get("asof") and tape_day and tape_day != entry.get("asof"):
+                            actual = "up" if last_ret > 0 else ("down" if last_ret < 0 else "flat")
+                            hit = "H" if entry.get("guess") == actual else "M"
+                            entry["graded_on"] = tape_day
+                            entry["actual"] = actual
+                            entry["hit"] = hit
+                    # Store today's guess if tape is new and not already stored for this tape
+                    already = any(e.get("asof") == tape_day and e.get("ticker") == "MSFT" for e in log)
+                    if tape_day and tape_day != "unknown" and not already:
+                        log.append({
+                            "asof": tape_day,
+                            "ticker": "MSFT",
+                            "guess": current_guess,
+                            "last_ret_pct": last_ret * 100.0,
+                            "graded_on": None,
+                            "actual": None,
+                            "hit": None,
+                        })
+                        st.session_state.paper_oos_log = log
+                        save_paper_state()
+                    # Display
+                    st.write(f"Current in-sample hit rate: {hits*100:.0f}% over {n_ok} days. Next guess: {current_guess} (last session {last_ret*100:+.2f}%).")
+                    graded = [e for e in log if e.get("hit") in ("H", "M")]
+                    if graded:
+                        h = sum(1 for e in graded if e.get("hit") == "H")
+                        rate = h / len(graded) * 100.0 if graded else 0
+                        st.write(f"Running OOS hit rate: {rate:.0f}% ({h} H / {len(graded)-h} M over {len(graded)} graded sessions).")
+                    else:
+                        st.write("No graded OOS sessions yet. First grade appears on the next Refresh after a stored guess.")
+                    if log:
+                        show = pd.DataFrame(log[-20:])
+                        st.dataframe(show, use_container_width=True, hide_index=True)
+                else:
+                    st.caption("Not enough history for MSFT direction lab.")
+            else:
+                st.caption("MSFT not in current prices.")
+
+        with st.expander("Phase 7 mean-reversion lab — CLOSED, not a ticket", expanded=False):
+            st.caption(
+                "CLOSED. Five-day opposite rule. In-sample hit rate is a coin flip. Below 55 percent, so no graded call. "
+                "A new rule must beat 55 percent in-sample before it gets a graded call. This does not list tickets or change Hold."
+            )
+            names = [t for t in PINNED_SEED_TICKERS if t in prices.columns]
+            if not names:
+                names = [str(c) for c in prices.columns]
+            rows = []
+            for nm in names:
+                lab = mean_reversion_lab(prices[nm])
+                if lab is None:
+                    rows.append({"Ticker": nm, "5-day %": np.nan, "Next guess": "n/a", "Hit rate %": np.nan, "Days": 0})
+                    continue
+                hits, nxt, trail_now, n_ok = lab
+                guess = "up" if nxt > 0 else ("down" if nxt < 0 else "flat")
+                rows.append({
+                    "Ticker": nm,
+                    "5-day %": trail_now * 100.0,
+                    "Next guess": guess,
+                    "Hit rate %": hits * 100.0,
+                    "Days": n_ok,
+                })
+            score = pd.DataFrame(rows)
+            if score.empty:
+                st.caption("Not enough history for the mean-reversion lab.")
+            else:
+                st.dataframe(
+                    score.style.format({"5-day %": "{:+.2f}", "Hit rate %": "{:.0f}", "Days": "{:.0f}"}, na_rep="n/a"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                good = score["Hit rate %"].dropna()
+                if len(good):
+                    avg = float(good.mean())
+                    st.caption(
+                        "Average hit rate {0:.0f} percent across {1} names. Coin flip is 50. Simulation only. Not a ticket.".format(
+                            avg, int(len(good))
+                        )
+                    )
+                    if avg < 55.0:
+                        st.caption("Below 55 percent. This rule has not earned a graded call. Still not a ticket.")
+                    else:
+                        st.caption("At or above 55 percent. Worth a graded call later. Still not a ticket.")
 
         hist = list(st.session_state.get("paper_decisions") or [])
         if hist:
@@ -1727,4 +2122,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.16 • MSFT next-day direction lab • simulation only")
+st.caption("v2.27 • Phase 11 drift dry run • simulation only")
