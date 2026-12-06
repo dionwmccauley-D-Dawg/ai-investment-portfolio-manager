@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.29", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.29")
+st.set_page_config(page_title="AI Portfolio Manager v2.30", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.30")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -483,6 +483,269 @@ def portfolio_vol(weight_map, cov):
         return vol
     except Exception:
         return np.nan
+
+
+def _normalized_vol_weights(weight_map, cov):
+    """Same weight normalization as portfolio_vol: cov columns only, then rescale to 1."""
+    cols = list(cov.columns)
+    w = pd.Series(weight_map).reindex(cols).fillna(0.0).astype(float)
+    if w.sum() <= 0:
+        return w, False
+    return w / w.sum(), True
+
+
+def risk_contributions(weight_map, cov):
+    """Euler risk contributions in the same units as estimated book vol.
+
+    RC_i = w_i * (Sigma w)_i / sigma_p, where w and Sigma are those used by
+    portfolio_vol (target/optimizer mix, covariance already annualized).
+    Sum of RC_i equals sigma_p when sigma_p is finite and positive.
+    Cash is not in the covariance, so it is omitted here (contribution 0).
+    A zero-variance name contributes 0 when (Sigma w)_i is 0. If book vol
+    itself is 0, contributions are 0 when every marginal is 0, otherwise NaN.
+    """
+    sigma_p = portfolio_vol(weight_map, cov)
+    cols = list(cov.columns)
+    w, ok = _normalized_vol_weights(weight_map, cov)
+    empty = pd.Series(np.nan, index=cols)
+    if (not ok) or (sigma_p is None) or (not np.isfinite(sigma_p)):
+        return empty, sigma_p
+    try:
+        mat = np.asarray(cov.loc[cols, cols].astype(float).values, dtype=float)
+        sigma_w = mat @ w.values
+        raw = w.values * sigma_w
+        if sigma_p <= 1e-12:
+            if np.allclose(raw, 0.0, atol=1e-12):
+                return pd.Series(0.0, index=cols), float(sigma_p)
+            return empty, sigma_p
+        contrib = raw / sigma_p
+        return pd.Series(contrib, index=cols), float(sigma_p)
+    except Exception:
+        return empty, sigma_p
+
+
+def pnl_contributions(pos_df, paper_unreal, include_cash=False):
+    """Per-holding Unreal P&L taken from the existing paper book.
+
+    Uses pos_df['Unreal $'] so the total matches the app's Unreal P&L
+    (shares x (last price - average cost); average cost is the pinned
+    cost when there are no fills). Cash contributes 0.
+    """
+    rows = []
+    if pos_df is not None and not getattr(pos_df, "empty", True) and "Ticker" in pos_df.columns:
+        for _, row in pos_df.iterrows():
+            u = row.get("Unreal $")
+            u = float(u) if u is not None and np.isfinite(u) else np.nan
+            rows.append({"Ticker": str(row["Ticker"]), "Unreal $": u})
+    if include_cash:
+        rows.append({"Ticker": "Cash", "Unreal $": 0.0})
+    if not rows:
+        return pd.DataFrame(columns=["Ticker", "Unreal $", "Unreal share %"])
+    out = pd.DataFrame(rows)
+    total = float(paper_unreal) if paper_unreal is not None and np.isfinite(paper_unreal) else np.nan
+    if np.isfinite(total) and abs(total) > 1e-12:
+        out["Unreal share %"] = [
+            (float(x) / total * 100.0) if np.isfinite(x) else np.nan
+            for x in out["Unreal $"]
+        ]
+    else:
+        out["Unreal share %"] = np.nan
+    return out
+
+
+def build_attribution_table(
+    pos_df,
+    paper_unreal,
+    paper_nav,
+    weight_map,
+    cov,
+    show_cash=0.0,
+    include_cash=False,
+    threshold_pct=0.05,
+):
+    """Weight, drift, Unreal P&L, and risk contribution by holding.
+
+    Drift is the same as paper_plan_from_book: current % of paper NAV
+    minus target % from weight_map. Risk contributions use the same
+    target/optimizer weights and covariance as estimated book vol, so
+    they sum to that displayed figure (not to a second, drifted-book vol).
+    """
+    nav = float(paper_nav) if paper_nav is not None and np.isfinite(paper_nav) else 0.0
+    rc, sigma_p = risk_contributions(weight_map, cov)
+    pnl = pnl_contributions(pos_df, paper_unreal, include_cash=include_cash)
+
+    names = []
+    pos_map = {}
+    if pos_df is not None and not getattr(pos_df, "empty", True) and "Ticker" in pos_df.columns:
+        for _, row in pos_df.iterrows():
+            t = str(row["Ticker"])
+            if t not in pos_map:
+                names.append(t)
+            pos_map[t] = row
+    for t, w in (weight_map or {}).items():
+        if float(w) > 0 and str(t) not in pos_map and str(t) not in names:
+            names.append(str(t))
+    if include_cash and "Cash" not in names:
+        names.append("Cash")
+
+    pnl_map = {}
+    if pnl is not None and not pnl.empty:
+        for _, row in pnl.iterrows():
+            pnl_map[str(row["Ticker"])] = row
+
+    thresh = float(threshold_pct) if threshold_pct is not None and np.isfinite(threshold_pct) else 0.05
+    rows = []
+    for t in names:
+        if t == "Cash":
+            cur = (float(show_cash) / nav * 100.0) if nav > 0 else 0.0
+            named_tgt = sum(float(w) * 100.0 for w in (weight_map or {}).values() if float(w) > 0)
+            tgt = max(0.0, 100.0 - named_tgt)
+            drift = cur - tgt
+            unreal = 0.0
+            if paper_unreal is not None and np.isfinite(paper_unreal) and abs(paper_unreal) > 1e-12:
+                unreal_share = 0.0
+            else:
+                unreal_share = np.nan
+            rc_val = 0.0 if (sigma_p is not None and np.isfinite(sigma_p)) else np.nan
+            rc_share = 0.0 if (sigma_p is not None and np.isfinite(sigma_p)) else np.nan
+        else:
+            pos = pos_map.get(t)
+            mv = 0.0
+            if pos is not None:
+                raw_mv = pos.get("Market value")
+                if raw_mv is not None and np.isfinite(raw_mv):
+                    mv = float(raw_mv)
+                if "Paper %" in pos and pos["Paper %"] is not None and np.isfinite(pos["Paper %"]):
+                    cur = float(pos["Paper %"])
+                else:
+                    cur = (mv / nav * 100.0) if nav > 0 else 0.0
+            else:
+                cur = 0.0
+            tgt = float((weight_map or {}).get(t, 0.0) or 0.0) * 100.0
+            drift = cur - tgt
+            urow = pnl_map.get(t)
+            if urow is not None and np.isfinite(urow.get("Unreal $", np.nan)):
+                unreal = float(urow["Unreal $"])
+            elif pos is not None and pos.get("Unreal $") is not None and np.isfinite(pos["Unreal $"]):
+                unreal = float(pos["Unreal $"])
+            else:
+                unreal = np.nan
+            if paper_unreal is not None and np.isfinite(paper_unreal) and abs(paper_unreal) > 1e-12 and np.isfinite(unreal):
+                unreal_share = unreal / float(paper_unreal) * 100.0
+            else:
+                unreal_share = np.nan
+            if t in rc.index and np.isfinite(rc[t]):
+                rc_val = float(rc[t])
+                rc_share = (rc_val / float(sigma_p) * 100.0) if (sigma_p is not None and np.isfinite(sigma_p) and sigma_p > 1e-12) else (0.0 if (sigma_p is not None and np.isfinite(sigma_p)) else np.nan)
+            else:
+                rc_val = np.nan
+                rc_share = np.nan
+        past = "Yes" if (np.isfinite(drift) and abs(drift) >= thresh * 100.0) else "No"
+        rows.append({
+            "Ticker": t,
+            "Weight now %": cur,
+            "Target %": tgt,
+            "Drift pts": drift,
+            "Past threshold": past,
+            "Unreal $": unreal,
+            "Unreal share %": unreal_share,
+            "Risk contrib": rc_val,
+            "Risk share %": rc_share,
+        })
+
+    body = pd.DataFrame(rows)
+    if body.empty:
+        body = pd.DataFrame(columns=[
+            "Ticker", "Weight now %", "Target %", "Drift pts", "Past threshold",
+            "Unreal $", "Unreal share %", "Risk contrib", "Risk share %",
+        ])
+        return body, sigma_p
+
+    weight_sum = float(pd.to_numeric(body["Weight now %"], errors="coerce").sum())
+    target_sum = float(pd.to_numeric(body["Target %"], errors="coerce").sum())
+    official_unreal = float(paper_unreal) if paper_unreal is not None and np.isfinite(paper_unreal) else float(
+        pd.to_numeric(body["Unreal $"], errors="coerce").sum()
+    )
+    if np.isfinite(official_unreal) and abs(official_unreal) > 1e-12:
+        unreal_share_total = 100.0
+    else:
+        unreal_share_total = np.nan
+    if sigma_p is not None and np.isfinite(sigma_p):
+        rc_total = float(sigma_p)
+        rc_share_total = 100.0
+    else:
+        rc_total = np.nan
+        rc_share_total = np.nan
+    total = {
+        "Ticker": "Total",
+        "Weight now %": weight_sum,
+        "Target %": target_sum,
+        "Drift pts": np.nan,
+        "Past threshold": "",
+        "Unreal $": official_unreal,
+        "Unreal share %": unreal_share_total,
+        "Risk contrib": rc_total,
+        "Risk share %": rc_share_total,
+    }
+    out = pd.concat([body, pd.DataFrame([total])], ignore_index=True)
+    return out, sigma_p
+
+
+def attribution_plain_caption(attr_df, book_vol, target_vol):
+    """Plain-language note from the table. Names and figures are computed, not hardcoded."""
+    if attr_df is None or getattr(attr_df, "empty", True) or "Ticker" not in attr_df.columns:
+        return "Attribution of Unreal P&L and estimated book vol by holding. Informational only, not a recommendation."
+    work = attr_df[attr_df["Ticker"] != "Total"].copy()
+    if work.empty:
+        return "No holdings to attribute yet. Informational only, not a recommendation."
+    bits = []
+    if "Unreal $" in work.columns and work["Unreal $"].notna().any():
+        row = work.loc[work["Unreal $"].abs().idxmax()]
+        share = row.get("Unreal share %")
+        share_bit = ""
+        if share is not None and np.isfinite(share):
+            share_bit = " ({0:+.1f} percent of book Unreal)".format(float(share))
+        bits.append(
+            "{0} is the largest Unreal P&L contributor at {1:+,.0f} dollars{2}.".format(
+                row["Ticker"], float(row["Unreal $"]), share_bit
+            )
+        )
+    if "Risk share %" in work.columns and "Target %" in work.columns:
+        tmp = work.dropna(subset=["Risk share %", "Target %"]).copy()
+        if not tmp.empty:
+            tmp = tmp[tmp["Ticker"] != "Cash"]
+        if not tmp.empty:
+            tmp["_gap"] = tmp["Risk share %"] - tmp["Target %"]
+            diversifier = tmp.loc[tmp["_gap"].idxmin()]
+            if float(diversifier["_gap"]) < -1.0:
+                vol_bit = ""
+                if book_vol is not None and np.isfinite(book_vol) and target_vol is not None and np.isfinite(target_vol):
+                    vol_bit = " That is why estimated book vol is {0:.0%} versus the {1:.0%} target.".format(
+                        float(book_vol), float(target_vol)
+                    )
+                rc_pts = float(diversifier["Risk contrib"]) * 100.0 if np.isfinite(diversifier.get("Risk contrib", np.nan)) else np.nan
+                def _plain_pct(x):
+                    ax = abs(float(x))
+                    if ax < 1:
+                        return "{0:.1f} percent".format(float(x))
+                    return "{0:.0f} percent".format(float(x))
+                pts_bit = ""
+                if np.isfinite(rc_pts):
+                    pts_fmt = "{0:.2f}" if abs(rc_pts) < 0.1 else "{0:.1f}"
+                    pts_bit = " ({0} vol points)".format(pts_fmt.format(rc_pts))
+                bits.append(
+                    "{0} is {1} of the target mix but only {2} of estimated book vol{3}.{4}".format(
+                        diversifier["Ticker"],
+                        _plain_pct(diversifier["Target %"]),
+                        _plain_pct(diversifier["Risk share %"]),
+                        pts_bit,
+                        vol_bit,
+                    )
+                )
+    if not bits:
+        return "Attribution of Unreal P&L and estimated book vol by holding. Informational only, not a recommendation."
+    return " ".join(bits) + " Informational only, not a recommendation."
+
 
 def get_demo_prices(tickers_list, years=3):
     periods = years * 252
@@ -2333,6 +2596,56 @@ with tab5:
         else:
             st.caption("No positive market values for a pie.")
 
+    with st.expander("Attribution & risk contribution", expanded=False):
+        st.caption(
+            "How each holding adds to Unrealized P&L and to the estimated book vol already shown "
+            "in this tab. Risk contributions use the same target mix and the same covariance "
+            "as Estimated book vol (Ledoit-Wolf, annualized; sample covariance if shrinkage fails), "
+            "so they add up to that figure — not to a second vol based on drifted paper weights. "
+            "Weight now and drift use the paper book versus that same target, consistent with the "
+            "5 percent Hold line. Informational only, not a recommendation. Simulation only — not financial advice."
+        )
+        cash_share_attr = (float(show_cash) / float(paper_nav)) if (np.isfinite(paper_nav) and paper_nav > 0) else 0.0
+        include_cash_attr = bool(show_cash > 0.5 and cash_share_attr >= 0.005)
+        attr_df, attr_vol = build_attribution_table(
+            pos_df, paper_unreal, paper_nav, weights, S,
+            show_cash=show_cash, include_cash=include_cash_attr,
+            threshold_pct=threshold_pct,
+        )
+        if attr_df is None or getattr(attr_df, "empty", True):
+            st.caption("No holdings to attribute yet. Simulation only.")
+        else:
+            fmt_attr = attr_df.style.format({
+                "Weight now %": "{:.1f}%",
+                "Target %": "{:.1f}%",
+                "Drift pts": "{:+.2f}",
+                "Unreal $": "${:+,.0f}",
+                "Unreal share %": "{:+.1f}%",
+                "Risk contrib": "{:.2%}",
+                "Risk share %": "{:.1f}%",
+            }, na_rep="—")
+            if "Unreal $" in attr_df.columns:
+                fmt_attr = fmt_attr.map(color_pnl, subset=["Unreal $", "Unreal share %"])
+            st.dataframe(fmt_attr, use_container_width=True, hide_index=True)
+            st.caption(attribution_plain_caption(attr_df, book_vol, target_vol))
+            chart_src = attr_df[attr_df["Ticker"] != "Total"].copy()
+            if not chart_src.empty:
+                c1, c2 = st.columns(2)
+                with c1:
+                    pnl_chart = chart_src.set_index("Ticker")[["Unreal $"]].rename(columns={"Unreal $": "Unreal P&L ($)"})
+                    st.bar_chart(pnl_chart)
+                    st.caption("Unreal P&L by holding, in dollars. Simulation only.")
+                with c2:
+                    risk_chart = chart_src.set_index("Ticker")[["Risk contrib"]].copy()
+                    risk_chart["Risk contrib"] = risk_chart["Risk contrib"] * 100.0
+                    risk_chart = risk_chart.rename(columns={"Risk contrib": "Risk contrib (vol pts)"})
+                    st.bar_chart(risk_chart)
+                    st.caption(
+                        "Risk contribution in annualized vol points (same units as Estimated book vol). "
+                        "Simulation only."
+                    )
+            st.caption("Informational only, not a recommendation.")
+
     dl1, dl2, dl3, dl4 = st.columns(4)
     with dl1:
         snap = pd.DataFrame({"Ticker": list(weights.keys()), "Weight": list(weights.values())})
@@ -2481,4 +2794,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.29 • tape check + backup reminder • simulation only")
+st.caption("v2.30 • attribution + risk contribution • simulation only")
