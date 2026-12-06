@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.28", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.28")
+st.set_page_config(page_title="AI Portfolio Manager v2.29", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.29")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -62,6 +62,12 @@ if "paper_lab_grades" not in st.session_state:
     st.session_state.paper_lab_grades = []
 if "paper_oos_log" not in st.session_state:
     st.session_state.paper_oos_log = []
+if "refresh_done_this_session" not in st.session_state:
+    st.session_state.refresh_done_this_session = False
+if "backup_downloaded_this_session" not in st.session_state:
+    st.session_state.backup_downloaded_this_session = False
+if "last_refresh_at" not in st.session_state:
+    st.session_state.last_refresh_at = None
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -92,7 +98,7 @@ def paper_state_blob():
             cost[str(k)] = n
     lots = {str(k): int(v) for k, v in (st.session_state.get("paper_seed_lots") or {}).items()}
     seed_cash = _json_num(st.session_state.get("paper_seed_cash"))
-    return {
+    blob = {
         "version": 6,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "paper_ledger": ledger,
@@ -106,6 +112,10 @@ def paper_state_blob():
         "paper_lab_grades": list(st.session_state.get("paper_lab_grades") or []),
         "paper_oos_log": list(st.session_state.get("paper_oos_log") or []),
     }
+    last_refresh_at = st.session_state.get("last_refresh_at")
+    if last_refresh_at:
+        blob["last_refresh_at"] = str(last_refresh_at)
+    return blob
 
 
 def save_paper_state():
@@ -385,10 +395,24 @@ def apply_pinned_seed():
 
 
 
+def apply_optional_backup_fields(data):
+    if not isinstance(data, dict):
+        return
+    ts = data.get("last_refresh_at")
+    if isinstance(ts, str) and ts.strip():
+        st.session_state.last_refresh_at = ts.strip()
+
+
 if not st.session_state.paper_state_loaded:
     parsed = load_paper_state_from_disk()
     if parsed:
         apply_paper_state(parsed)
+        try:
+            if PAPER_STATE_PATH.exists():
+                raw = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
+                apply_optional_backup_fields(raw)
+        except Exception:
+            pass
     st.session_state.paper_state_loaded = True
 
 with st.sidebar:
@@ -415,6 +439,15 @@ with st.sidebar:
         st.session_state.load_message = ""
         st.session_state.status_shown = False
         st.session_state.dropped_tickers = []
+        st.session_state.refresh_done_this_session = True
+        st.session_state.backup_downloaded_this_session = False
+        try:
+            st.session_state.last_refresh_at = datetime.now(
+                ZoneInfo("America/Los_Angeles")
+            ).strftime("%Y-%m-%d %H:%M:%S %Z")
+        except Exception:
+            st.session_state.last_refresh_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        save_paper_state()
         st.cache_data.clear()
         st.rerun()
     st.caption("Low: 40–80% BND. High: BND cap 15%.")
@@ -943,6 +976,93 @@ def last_close_label(price_df):
         return "unknown"
 
 
+# Major NYSE full-session closures (observed dates). Early-close days still count as trading days.
+NYSE_FULL_CLOSE_DATES = frozenset({
+    "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
+    "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+})
+NYSE_TZ = "America/New_York"
+NYSE_COMPLETE_CLOSE_HOUR = 16
+NYSE_COMPLETE_CLOSE_MINUTE = 30
+
+
+def _as_date_str(day):
+    if day is None:
+        return None
+    if hasattr(day, "strftime"):
+        return day.strftime("%Y-%m-%d")
+    text = str(day).strip()
+    return text[:10] if text else None
+
+
+def nyse_now(now=None):
+    tz = ZoneInfo(NYSE_TZ)
+    if now is None:
+        return datetime.now(tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
+
+
+def is_nyse_holiday(day):
+    label = _as_date_str(day)
+    return bool(label) and label in NYSE_FULL_CLOSE_DATES
+
+
+def is_nyse_trading_day(day):
+    label = _as_date_str(day)
+    if not label:
+        return False
+    try:
+        ts = datetime.strptime(label, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return False
+    if ts.weekday() >= 5:
+        return False
+    return not is_nyse_holiday(ts)
+
+
+def most_recent_completed_trading_day(now=None):
+    """Latest NYSE session that has already closed.
+
+    Regular session close is 16:00 ET. Before about 16:30 ET, today does not
+    count yet, even when today is a trading day.
+    """
+    now_et = nyse_now(now)
+    cutoff = now_et.replace(
+        hour=NYSE_COMPLETE_CLOSE_HOUR,
+        minute=NYSE_COMPLETE_CLOSE_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    cursor = now_et.date() if now_et >= cutoff else (now_et.date() - timedelta(days=1))
+    for _ in range(14):
+        if is_nyse_trading_day(cursor):
+            return cursor.strftime("%Y-%m-%d")
+        cursor = cursor - timedelta(days=1)
+    return cursor.strftime("%Y-%m-%d")
+
+
+def tape_staleness(tape_date, now=None):
+    """Return (is_stale, tape_label, expected_date).
+
+    Stale when the latest tape date lags the most recent completed NYSE
+    session by one or more trading days.
+    """
+    expected = most_recent_completed_trading_day(now)
+    if tape_date in (None, "", "unknown"):
+        return True, "unknown", expected
+    tape_label = _as_date_str(tape_date)
+    try:
+        datetime.strptime(tape_label, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return True, str(tape_date), expected
+    return tape_label < expected, tape_label, expected
+
 
 def pacific_now():
     try:
@@ -1213,6 +1333,27 @@ if st.session_state.load_message and not st.session_state.status_shown:
     st.session_state.status_shown = True
 
 prices = st.session_state.prices
+if prices is not None:
+    stale, tape_label, expected_day = tape_staleness(last_close_label(prices))
+    if stale:
+        st.warning(
+            "Tape is behind the market. Latest close in the data is {0}. "
+            "The most recent completed NYSE session is {1}. "
+            "The data provider may be delayed. Try Refresh after the 16:00 ET close "
+            "(allow until about 16:30 ET), or check again later. "
+            "Simulation only — not financial advice.".format(tape_label, expected_day)
+        )
+if st.session_state.get("refresh_done_this_session"):
+    if st.session_state.get("backup_downloaded_this_session"):
+        backup_status = "Backup downloaded this session ✓"
+    else:
+        backup_status = "Not yet downloaded this session"
+    st.info(
+        "After Refresh, download paper_state.json from the "
+        "**Paper state backup — download after Refresh** expander at the bottom of this page. "
+        "The Space disk is temporary and can wipe this file on restart. "
+        "{0}. Simulation only — not financial advice.".format(backup_status)
+    )
 benchmark = to_1d_series(st.session_state.benchmark, "S&P 500")
 non_esg = ["JPM"] if esg_toggle else []
 active_tickers = [t for t in prices.columns if t not in non_esg] or list(prices.columns)
@@ -2242,13 +2383,19 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
             cur["oos_n"], cur["oos_graded_n"], cur["lots_txt"],
         )
     )
-    st.download_button(
+    downloaded = st.download_button(
         "Download paper_state backup (JSON)",
         data=json.dumps(paper_state_blob(), default=list, indent=2).encode("utf-8"),
         file_name="paper_state_backup_{0}.json".format(datetime.now().strftime("%Y-%m-%d")),
         mime="application/json",
         key="paper_backup_download",
     )
+    if downloaded:
+        st.session_state.backup_downloaded_this_session = True
+    if st.session_state.get("backup_downloaded_this_session"):
+        st.caption("Backup downloaded this session ✓")
+    elif st.session_state.get("refresh_done_this_session"):
+        st.caption("Not yet downloaded this session")
     up_backup = st.file_uploader(
         "Upload a paper_state backup to restore",
         type=["json"],
@@ -2319,6 +2466,7 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
                     initial_capital, tickers,
                 )
                 apply_paper_state(parsed, replace_all=True, protect_pin=keep_pin)
+                apply_optional_backup_fields(data)
                 if keep_pin:
                     apply_pinned_seed()
                 save_paper_state()
@@ -2333,4 +2481,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.28 • paper_state backup • simulation only")
+st.caption("v2.29 • tape check + backup reminder • simulation only")
