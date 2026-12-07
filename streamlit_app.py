@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import json
+import re
 import yfinance as yf
 from pypfopt import EfficientFrontier, risk_models, expected_returns, objective_functions
 from pypfopt.discrete_allocation import DiscreteAllocation, get_latest_prices
@@ -15,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.31", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.31")
+st.set_page_config(page_title="AI Portfolio Manager v2.32", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.32")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -68,6 +69,8 @@ if "backup_downloaded_this_session" not in st.session_state:
     st.session_state.backup_downloaded_this_session = False
 if "last_refresh_at" not in st.session_state:
     st.session_state.last_refresh_at = None
+if "refresh_clicks_this_session" not in st.session_state:
+    st.session_state.refresh_clicks_this_session = 0
 
 
 PAPER_STATE_PATH = Path(__file__).resolve().parent / "paper_state.json"
@@ -440,6 +443,9 @@ with st.sidebar:
         st.session_state.status_shown = False
         st.session_state.dropped_tickers = []
         st.session_state.refresh_done_this_session = True
+        st.session_state.refresh_clicks_this_session = int(
+            st.session_state.get("refresh_clicks_this_session") or 0
+        ) + 1
         st.session_state.backup_downloaded_this_session = False
         try:
             st.session_state.last_refresh_at = datetime.now(
@@ -1445,6 +1451,423 @@ def lab_scoreboard_row(label, rows, key, pending=0, min_graded=LAB_MIN_GRADED):
         "95% high %": (100.0 * band[1]) if band else None,
         "Too few": graded < min_graded,
     }
+
+
+def parse_decision_line(line):
+    """Pull decision, tape date, Unreal, largest drift, and tickets out of a stored line.
+
+    Missing or unparsable fields are None (shown as "—"). Never raises on bad input.
+    """
+    out = {
+        "decision": None,
+        "tape_date": None,
+        "unreal": None,
+        "drift_ticker": None,
+        "drift_pts": None,
+        "tickets": None,
+    }
+    try:
+        text = str(line or "").strip()
+    except Exception:
+        return out
+    if not text:
+        return out
+    try:
+        if re.search(r"\bNo tickets\b", text, re.I):
+            out["tickets"] = 0
+        else:
+            m = re.search(
+                r"Tickets:\s*(\d+)\s+affordable(?:\s*,\s*(\d+)\s+skipped)?",
+                text, re.I,
+            )
+            if m:
+                out["tickets"] = int(m.group(1))
+            else:
+                m = re.search(r"\b(?:AI has\s+)?(\d+)\s+paper tickets\b", text, re.I)
+                if m:
+                    out["tickets"] = int(m.group(1))
+        is_hold = bool(re.search(r"\bHold\b", text, re.I))
+        is_rebalance = bool(
+            re.search(r"^\s*Tickets\b|\brebalance\b|\bpaper tickets\b", text, re.I)
+        )
+        if is_hold and not (is_rebalance and not re.search(r"\bNo tickets\b", text, re.I)):
+            out["decision"] = "Hold"
+        elif is_rebalance:
+            out["decision"] = "rebalance"
+        m = re.search(r"\bas of\s+(\d{4}-\d{2}-\d{2})\b", text, re.I)
+        if m:
+            out["tape_date"] = m.group(1)
+        m = re.search(
+            r"(?:Paper\s+)?Unreal(?:ized)?(?:\s+P(?:&|&amp;)?L)?\s+([+\-−]?\d{1,3}(?:,\d{3})*(?:\.\d+)?)\s+dollars",
+            text, re.I,
+        )
+        if m:
+            out["unreal"] = float(m.group(1).replace(",", "").replace("−", "-"))
+        m = re.search(
+            r"Largest(?:\s+paper)?\s+drift\s+(?:is\s+)?([A-Za-z]{1,5})\s+(?:at\s+)?([+\-−]?\d+(?:\.\d+)?)\s*(?:points|pts\.?)",
+            text, re.I,
+        )
+        if m:
+            out["drift_ticker"] = m.group(1).upper()
+            out["drift_pts"] = float(m.group(2).replace("−", "-"))
+    except Exception:
+        return out
+    return out
+
+
+def iso_week_id(day):
+    """Return 'YYYY-Www' for a recorded date, or None when the date is unusable."""
+    label = _as_date_str(day)
+    if not label:
+        return None
+    try:
+        iso = datetime.strptime(label, "%Y-%m-%d").isocalendar()
+        return "{0}-W{1:02d}".format(int(iso[0]), int(iso[1]))
+    except (TypeError, ValueError):
+        return None
+
+
+def iso_week_range(week_id):
+    """Monday and Sunday (YYYY-MM-DD) of an ISO week id such as '2026-W50'."""
+    try:
+        m = re.match(r"^(\d{4})-W(\d{2})$", str(week_id or ""))
+        if not m:
+            return None, None
+        start = datetime.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+        end = start + timedelta(days=6)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    except Exception:
+        return None, None
+
+
+def format_week_label(week_id):
+    """'2026-W50 (Dec 7–13)' — never raises."""
+    start, end = iso_week_range(week_id)
+    if not start or not end:
+        return week_id or "—"
+    try:
+        a = datetime.strptime(start, "%Y-%m-%d")
+        b = datetime.strptime(end, "%Y-%m-%d")
+        if a.year != b.year:
+            span = "{0} {1}, {2}–{3} {4}, {5}".format(
+                a.strftime("%b"), a.day, a.year, b.strftime("%b"), b.day, b.year
+            )
+        elif a.month == b.month:
+            span = "{0} {1}–{2}".format(a.strftime("%b"), a.day, b.day)
+        else:
+            span = "{0} {1}–{2} {3}".format(a.strftime("%b"), a.day, b.strftime("%b"), b.day)
+        return "{0} ({1})".format(week_id, span)
+    except Exception:
+        return week_id or "—"
+
+
+def format_unreal_dollars(value):
+    if value is None or value == "—":
+        return "—"
+    try:
+        return "{0:+,.0f} dollars".format(float(value))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_drift(ticker, pts):
+    if not ticker or ticker == "—" or pts is None or pts == "—":
+        return "—"
+    try:
+        return "{0} {1:+.1f}".format(str(ticker), float(pts))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_tickets(value):
+    if value is None or value == "—":
+        return "—"
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_pin_held(lots, cash=None, asof=None):
+    """AAPL 21 / MSFT 15 / …, optional cash and cost-lock date. Never raises."""
+    try:
+        if not lots or not isinstance(lots, dict):
+            return "—"
+        order = ("AAPL", "MSFT", "JPM", "V", "KO", "BND")
+        keys = [k for k in order if k in lots] + [k for k in lots if k not in order]
+        bits = []
+        for k in keys:
+            try:
+                bits.append("{0} {1:.0f}".format(k, float(lots[k])))
+            except (TypeError, ValueError):
+                continue
+        if not bits:
+            return "—"
+        text = " / ".join(bits)
+        extras = []
+        if asof:
+            extras.append("cost locked {0}".format(asof))
+        if cash is not None:
+            try:
+                extras.append("cash ${0:,.0f}".format(float(cash)))
+            except (TypeError, ValueError):
+                pass
+        if extras:
+            text = "{0} ({1})".format(text, ", ".join(extras))
+        return text
+    except Exception:
+        return "—"
+
+
+def group_decisions_by_week(decisions):
+    """One row per ISO week of the recorded date, using the latest entry in that week.
+
+    Latest means the highest recorded date, then the later list position. Bad rows are skipped.
+    """
+    buckets = {}
+    for i, row in enumerate(decisions or []):
+        if not isinstance(row, dict):
+            continue
+        day = _as_date_str(row.get("date"))
+        week = iso_week_id(day)
+        if not week:
+            continue
+        prev = buckets.get(week)
+        if prev is None or day > prev["date"] or (day == prev["date"] and i > prev["_i"]):
+            parsed = parse_decision_line(row.get("line"))
+            buckets[week] = {
+                "week": week,
+                "week_label": format_week_label(week),
+                "date": day,
+                "line": str(row.get("line") or "").strip() or "—",
+                "decision": parsed["decision"] or "—",
+                "tape_date": parsed["tape_date"] or "—",
+                "unreal": parsed["unreal"],
+                "drift_ticker": parsed["drift_ticker"] or "—",
+                "drift_pts": parsed["drift_pts"],
+                "tickets": parsed["tickets"],
+                "_i": i,
+            }
+    rows = [buckets[k] for k in sorted(buckets, reverse=True)]
+    for r in rows:
+        r.pop("_i", None)
+    return rows
+
+
+def week_table_records(week_rows, live_row=None):
+    """Display records for the weekly table; live_row is prepended when given."""
+    records = []
+    if live_row:
+        records.append(live_row)
+    for r in week_rows or []:
+        records.append({
+            "Week": r.get("week_label") or r.get("week") or "—",
+            "Recorded": r.get("date") or "—",
+            "Decision": r.get("decision") or "—",
+            "Tape": r.get("tape_date") or "—",
+            "Unreal": format_unreal_dollars(r.get("unreal")),
+            "Largest drift": format_drift(r.get("drift_ticker"), r.get("drift_pts")),
+            "Tickets": format_tickets(r.get("tickets")),
+        })
+    return records
+
+
+def live_week_row(tape_date=None, unreal=None, drift_ticker=None, drift_pts=None, tickets=None, decision=None):
+    """Display row labeled 'This week (live)'. Missing fields are '—'."""
+    has_live = False
+    tape = None
+    try:
+        tape = _as_date_str(tape_date)
+        if tape and tape != "unknown":
+            has_live = True
+        else:
+            tape = None
+    except Exception:
+        tape = None
+    try:
+        if unreal is not None and unreal != "—" and np.isfinite(float(unreal)):
+            has_live = True
+        else:
+            unreal = None
+    except (TypeError, ValueError):
+        unreal = None
+    try:
+        if drift_ticker and drift_pts is not None and drift_pts != "—":
+            float(drift_pts)
+            has_live = True
+        else:
+            drift_ticker, drift_pts = None, None
+    except (TypeError, ValueError):
+        drift_ticker, drift_pts = None, None
+    if not has_live:
+        return None
+    return {
+        "Week": "This week (live)",
+        "Recorded": "—",
+        "Decision": decision or "—",
+        "Tape": tape or "—",
+        "Unreal": format_unreal_dollars(unreal),
+        "Largest drift": format_drift(drift_ticker, drift_pts),
+        "Tickets": format_tickets(tickets),
+    }
+
+
+def lab_scoreboard_pair(lab_grades, oos_log, pinned_guesses=None):
+    """Direction-lab and MSFT OOS scoreboard rows, reusing lab_scoreboard_row."""
+    lab_rows = [r for r in (lab_grades or []) if isinstance(r, dict)]
+    guesses = pinned_guesses or {}
+    graded_keys = {str(r.get("Ticker")) for r in lab_rows if r.get("Hit") in ("H", "M")}
+    lab_pending = len([t for t in guesses if t not in graded_keys]) if guesses else 0
+    oos_rows = [r for r in (oos_log or []) if isinstance(r, dict)]
+    oos_pending = len([r for r in oos_rows if r.get("hit") not in ("H", "M")])
+    return [
+        lab_scoreboard_row("Direction lab (graded batch in backup)", lab_rows, "Hit", pending=lab_pending),
+        lab_scoreboard_row("MSFT OOS log", oos_rows, "hit", pending=oos_pending),
+    ]
+
+
+def _md_cell(value):
+    text = "—" if value is None else str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _md_table(headers, rows):
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(_md_cell(c) for c in row) + " |")
+    return "\n".join(lines)
+
+
+def format_lab_markdown_table(lab_rows):
+    headers = ["Lab", "Hits", "Graded", "Pending", "Hit rate %", "95% low %", "95% high %"]
+    body = []
+    for r in lab_rows or []:
+        rate = r.get("Hit rate %")
+        lo = r.get("95% low %")
+        hi = r.get("95% high %")
+        body.append([
+            r.get("Lab") or "—",
+            r.get("Hits", "—"),
+            r.get("Graded", "—"),
+            r.get("Pending", "—"),
+            "—" if rate is None else "{0:.0f}".format(rate),
+            "—" if lo is None else "{0:.0f}".format(lo),
+            "—" if hi is None else "{0:.0f}".format(hi),
+        ])
+    if not body:
+        body.append(["—", "—", "—", "—", "—", "—", "—"])
+    return _md_table(headers, body)
+
+
+def format_week_markdown_table(records):
+    headers = ["Week", "Recorded", "Decision", "Tape", "Unreal", "Largest drift", "Tickets"]
+    keys = headers
+    body = [[r.get(k, "—") for k in keys] for r in (records or [])]
+    if not body:
+        body.append(["—"] * len(headers))
+    return _md_table(headers, body)
+
+
+WEEKLY_REPORT_DISCLAIMER = (
+    "Educational simulation only — not financial advice. This is a paper simulation. "
+    "No trades are sent. Past performance does not guarantee future results."
+)
+
+
+def weekly_report_filename(day=None):
+    label = _as_date_str(day)
+    if not label:
+        return "weekly_report.md"
+    return "weekly_report_{0}.md".format(label)
+
+
+def build_weekly_report_markdown(
+    report_date,
+    tape_date=None,
+    decision_line=None,
+    unreal=None,
+    drift_ticker=None,
+    drift_pts=None,
+    tickets=None,
+    pin_lots=None,
+    pin_cash=None,
+    pin_asof=None,
+    lab_rows=None,
+    week_records=None,
+    version="v2.32",
+    week_id=None,
+):
+    """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
+    try:
+        day = _as_date_str(report_date) or "—"
+        week_bit = format_week_label(week_id) if week_id else (iso_week_id(day) and format_week_label(iso_week_id(day)))
+        tape = _as_date_str(tape_date) or (tape_date if tape_date and tape_date != "unknown" else None) or "—"
+        line = str(decision_line).strip() if decision_line else "—"
+        pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
+        parts = [
+            "# Weekly report card — {0}".format(version or "v2.32"),
+            "",
+            "- Date: {0} (America/Los_Angeles)".format(day),
+        ]
+        if week_bit:
+            parts.append("- Week: {0}".format(week_bit))
+        parts.extend([
+            "- Tape date: {0}".format(tape),
+            "- Decision line: {0}".format(line),
+            "- Unreal: {0}".format(format_unreal_dollars(unreal)),
+            "- Largest drift: {0}".format(format_drift(drift_ticker, drift_pts)),
+            "- Tickets: {0}".format(format_tickets(tickets)),
+            "- Pin held: {0}".format(pin),
+            "",
+            "## Lab scoreboard",
+            "",
+            "Scored only, never wired to tickets. Informational, not a recommendation.",
+            "",
+            format_lab_markdown_table(lab_rows),
+            "",
+            "## Week history",
+            "",
+            format_week_markdown_table(week_records),
+            "",
+            "---",
+            "",
+            WEEKLY_REPORT_DISCLAIMER,
+        ])
+        return "\n".join(parts)
+    except Exception:
+        return "# Weekly report card — v2.32\n\n{0}".format(WEEKLY_REPORT_DISCLAIMER)
+
+
+REFRESH_REPEAT_NOTE = (
+    "Refresh was pressed more than once today. The standing rule is one Refresh per Monday. "
+    "This is a reminder only. It does not change Hold, the pin, or tickets."
+)
+
+
+def decision_dates_with_multiple_entries(decisions):
+    """Recorded dates that appear more than once in paper_decisions."""
+    counts = {}
+    for row in decisions or []:
+        if not isinstance(row, dict):
+            continue
+        day = _as_date_str(row.get("date"))
+        if day:
+            counts[day] = counts.get(day, 0) + 1
+    return sorted(d for d, n in counts.items() if n > 1)
+
+
+def refresh_repeat_note(decisions, session_clicks=0):
+    """Gentle reminder text, or None when Refresh does not look repeated."""
+    try:
+        clicks = int(session_clicks or 0)
+    except (TypeError, ValueError):
+        clicks = 0
+    if clicks > 1 or decision_dates_with_multiple_entries(decisions):
+        return REFRESH_REPEAT_NOTE
+    return None
 
 
 def pacific_now():
@@ -2459,6 +2882,121 @@ with tab5:
             lines = ["{0} — {1}".format(h.get("date") or "—", h.get("line") or "") for h in hist[-10:]]
             st.caption("Newest last. Stored with the paper book backup. Simulation only.")
             st.info("\n\n".join("- " + x for x in lines))
+        with st.expander("Weekly report card — display only", expanded=False):
+            st.caption("Display only. Informational, not a recommendation. Not financial advice.")
+            try:
+                _hist = [h for h in hist if isinstance(h, dict)]
+                _week_rows = group_decisions_by_week(_hist)
+                _lab_rows = lab_scoreboard_pair(
+                    st.session_state.get("paper_lab_grades"),
+                    st.session_state.get("paper_oos_log"),
+                    pinned_guesses=PINNED_LAB_GUESSES,
+                )
+                _live_tape = last_close_label(prices)
+                _live_unreal = None
+                try:
+                    _u = book_now[4] if book_now is not None and len(book_now) > 4 else None
+                    if _u is not None and np.isfinite(_u):
+                        _live_unreal = float(_u)
+                except Exception:
+                    _live_unreal = None
+                _live_drift_t, _live_drift_p = None, None
+                _live_tickets, _live_decision = None, None
+                try:
+                    if paper_plan is not None and not getattr(paper_plan, "empty", True) and "Drift pts" in paper_plan.columns:
+                        _top = paper_plan.iloc[paper_plan["Drift pts"].abs().idxmax()]
+                        _live_drift_t = str(_top["Ticker"])
+                        _live_drift_p = float(_top["Drift pts"])
+                    if raw_tickets is None or getattr(raw_tickets, "empty", True):
+                        _live_tickets = 0
+                        _live_decision = "Hold"
+                    else:
+                        _live_tickets = int(len(raw_tickets))
+                        _live_decision = "rebalance"
+                except Exception:
+                    _live_drift_t, _live_drift_p, _live_tickets, _live_decision = None, None, None, None
+                _live_row = live_week_row(
+                    tape_date=_live_tape,
+                    unreal=_live_unreal,
+                    drift_ticker=_live_drift_t,
+                    drift_pts=_live_drift_p,
+                    tickets=_live_tickets,
+                    decision=_live_decision,
+                )
+                _week_records = week_table_records(_week_rows, live_row=_live_row)
+                if _week_records:
+                    st.dataframe(pd.DataFrame(_week_records), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("No stored weekly decisions yet.")
+                if _live_row:
+                    st.caption(
+                        "This week (live): tape {0}, Unreal {1}, largest drift {2}, tickets {3}. "
+                        "Live values come from this session's book, not a stored decision.".format(
+                            _live_row["Tape"], _live_row["Unreal"],
+                            _live_row["Largest drift"], _live_row["Tickets"],
+                        )
+                    )
+                _lab_df = pd.DataFrame([{k: v for k, v in r.items() if k != "Too few"} for r in _lab_rows])
+                st.caption("Lab scoreboard (scored only, never wired to tickets).")
+                st.dataframe(
+                    _lab_df.style.format(
+                        {"Hit rate %": "{:.0f}", "95% low %": "{:.0f}", "95% high %": "{:.0f}"},
+                        na_rep="n/a",
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                _note = refresh_repeat_note(
+                    _hist,
+                    session_clicks=st.session_state.get("refresh_clicks_this_session") or 0,
+                )
+                if _note:
+                    st.caption(_note)
+                _today = pacific_today()
+                _this_week = iso_week_id(_today)
+                _week_match = next((r for r in _week_rows if r.get("week") == _this_week), None)
+                _md_line = (_week_match or {}).get("line") or (
+                    "{0} as of {1}.".format(_live_decision, _live_tape)
+                    if _live_decision and _live_tape else None
+                )
+                _md_unreal = (_week_match or {}).get("unreal")
+                if _md_unreal is None:
+                    _md_unreal = _live_unreal
+                _md_drift_t = (_week_match or {}).get("drift_ticker")
+                _md_drift_p = (_week_match or {}).get("drift_pts")
+                if not _md_drift_t or _md_drift_t == "—":
+                    _md_drift_t, _md_drift_p = _live_drift_t, _live_drift_p
+                _md_tickets = (_week_match or {}).get("tickets")
+                if _md_tickets is None:
+                    _md_tickets = _live_tickets
+                _md_tape = (_week_match or {}).get("tape_date")
+                if not _md_tape or _md_tape == "—":
+                    _md_tape = _live_tape
+                _md = build_weekly_report_markdown(
+                    _today,
+                    tape_date=_md_tape,
+                    decision_line=_md_line,
+                    unreal=_md_unreal,
+                    drift_ticker=_md_drift_t,
+                    drift_pts=_md_drift_p,
+                    tickets=_md_tickets,
+                    pin_lots=PINNED_SEED_LOTS,
+                    pin_cash=PINNED_SEED_CASH,
+                    pin_asof=PINNED_SEED_ASOF,
+                    lab_rows=_lab_rows,
+                    week_records=_week_records,
+                    version="v2.32",
+                    week_id=_this_week,
+                )
+                st.download_button(
+                    "Download weekly report (Markdown)",
+                    data=_md.encode("utf-8"),
+                    file_name=weekly_report_filename(_today),
+                    mime="text/markdown",
+                    key="weekly_report_md",
+                )
+            except Exception:
+                st.caption("Weekly report card could not be built from the current book. Simulation only.")
         tight = paper_plan_from_book(pos_now, paper_nav_now, weights, last_px, threshold=0.01)
         n_tight = 0 if tight is None or tight.empty else int((tight["Action"] != "Hold").sum())
         n_now = 0 if raw_tickets is None or raw_tickets.empty else int(len(raw_tickets))
@@ -2952,4 +3490,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.31 • OOS grader + lab scoreboard • simulation only")
+st.caption("v2.32 • weekly report card • simulation only")
