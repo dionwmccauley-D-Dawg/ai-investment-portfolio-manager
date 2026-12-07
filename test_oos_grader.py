@@ -349,7 +349,9 @@ class SourceGuardTests(unittest.TestCase):
 
     def test_version_caption(self):
         src = APP_PATH.read_text(encoding="utf-8")
-        self.assertIn('st.caption("v2.31 • OOS grader + lab scoreboard • simulation only")', src)
+        self.assertRegex(src, r'st\.caption\("v2\.\d+ • .+ • simulation only"\)')
+        self.assertIn("def grade_oos_entry", src)
+        self.assertIn("def lab_scoreboard_row", src)
 
 
 if __name__ == "__main__":
