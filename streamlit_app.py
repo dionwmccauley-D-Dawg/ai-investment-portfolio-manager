@@ -16,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.34", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.34")
+st.set_page_config(page_title="AI Portfolio Manager v2.35", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.35")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -1301,8 +1301,33 @@ def normalize_to_base(series, base=50000.0):
     return s * (float(base) / float(s.iloc[0]))
 
 
-def book_value_series(price_df, lots, cash):
-    """Pinned book value by day: sum(lots x close) + cash. None if any lot name is missing."""
+def pinned_cost_nav(lots, cash, cost):
+    """Lots times pinned cost plus cash. None if any name is missing or non-finite."""
+    if not lots or cost is None:
+        return None
+    try:
+        total = float(cash or 0.0)
+        for t, sh in lots.items():
+            if t not in cost:
+                return None
+            px = float(cost[t])
+            if not np.isfinite(px):
+                return None
+            total += float(sh) * px
+        if not np.isfinite(total):
+            return None
+        return float(total)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def book_value_series(price_df, lots, cash, cost=None, start_day=None):
+    """Pinned book value by day: lots x close + cash.
+
+    When cost and start_day are given, the first date on or after start_day
+    is lots x pinned cost + cash (the cost-lock basis), not that day's close.
+    Later dates stay at lots x close + cash. None if any lot name is missing.
+    """
     if price_df is None or getattr(price_df, "empty", True) or not lots:
         return None
     names = [str(t) for t in lots]
@@ -1310,7 +1335,20 @@ def book_value_series(price_df, lots, cash):
         return None
     px = price_df[names].apply(pd.to_numeric, errors="coerce")
     val = sum(px[t] * float(lots[t]) for t in names) + float(cash or 0.0)
-    return val.dropna()
+    val = val.dropna()
+    if val.empty:
+        return None
+    if cost is None or start_day is None:
+        return val
+    basis = pinned_cost_nav(lots, cash, cost)
+    if basis is None:
+        return None
+    pos = first_index_on_or_after(val.index, start_day)
+    if pos is None:
+        return None
+    val = val.copy()
+    val.iloc[pos] = basis
+    return val
 
 
 def blend_buy_and_hold(spy, bnd, w_spy=0.6, base=50000.0):
@@ -1358,18 +1396,22 @@ def annualized_vol_pct(series, periods=252):
     return float(r.std(ddof=1)) * float(np.sqrt(periods)) * 100.0
 
 
-def build_benchmark_frame(price_df, spy, bnd, lots, cash, start_day, base=50000.0):
+def build_benchmark_frame(price_df, spy, bnd, lots, cash, start_day, base=50000.0, cost=None):
     """Book, SPY, and 60/40 on shared dates from the first close on or after start_day.
 
-    Every line is scaled to base at the start. Returns (frame, message). The frame is
-    None, with a plain message, when anything needed is missing. Never raises.
+    The book starts at lots x pinned cost + cash on that date, then marks to
+    close. SPY and the 60/40 mix are scaled to base at the start. Returns
+    (frame, message). The frame is None, with a plain message, when anything
+    needed is missing. Never raises.
     """
     try:
         if spy is None or getattr(spy, "empty", True):
             return None, "SPY data is not available right now."
         if bnd is None or getattr(bnd, "empty", True):
             return None, "BND data is not available right now."
-        book = book_value_series(price_df, lots, cash)
+        if cost is None:
+            return None, "The pinned cost basis is not available."
+        book = book_value_series(price_df, lots, cash, cost=cost, start_day=start_day)
         if book is None or book.empty:
             return None, "The pinned book names are not all on the price tape."
         book.index = pd.to_datetime(book.index)
@@ -1383,7 +1425,7 @@ def build_benchmark_frame(price_df, spy, bnd, lots, cash, start_day, base=50000.
         book = book.loc[common]; spy = spy.loc[common]; bnd = bnd.loc[common]
         mix = blend_buy_and_hold(spy, bnd, 0.6, base)
         frame = pd.DataFrame({
-            "Pinned book": normalize_to_base(book, base),
+            "Pinned book": book,
             "SPY buy-and-hold": normalize_to_base(spy, base),
             "60/40 SPY/BND": mix,
         })
@@ -1427,12 +1469,210 @@ def build_benchmark_figure(frame):
             hovertemplate="%{x|%Y-%m-%d}: $%{y:,.0f}<extra>" + str(c) + "</extra>",
         ))
     fig.update_layout(
-        title="Value of $50,000 from the cost lock",
+        title="Value from the cost lock",
         yaxis_title="Value ($)", xaxis_title="",
         height=360, margin=dict(t=50, b=40, l=60, r=20),
         legend=dict(orientation="h", y=-0.2),
     )
     return fig
+
+
+CONSISTENCY_PASS = "✅ pass"
+CONSISTENCY_FLAG = "⚠️ flag"
+BOOK_RETURN_TOL_PTS = 0.01
+WEIGHT_SUM_TOL_PTS = 0.1
+
+
+def unreal_return_pct(unreal, cost_nav):
+    """Unreal P&L as a percent of the pinned cost basis."""
+    try:
+        u = float(unreal); c = float(cost_nav)
+    except (TypeError, ValueError):
+        return np.nan
+    if not np.isfinite(u) or not np.isfinite(c) or c == 0:
+        return np.nan
+    return (u / c) * 100.0
+
+
+def weights_including_cash_pct(pos_df, cash, nav):
+    """Sum of holding Paper % plus cash as a percent of paper NAV."""
+    if nav is None:
+        return np.nan
+    try:
+        nav = float(nav)
+    except (TypeError, ValueError):
+        return np.nan
+    if not np.isfinite(nav) or nav == 0:
+        return np.nan
+    total = 0.0
+    if pos_df is not None and not getattr(pos_df, "empty", True) and "Paper %" in pos_df.columns:
+        total += float(pd.to_numeric(pos_df["Paper %"], errors="coerce").fillna(0.0).sum())
+    if cash is not None:
+        try:
+            c = float(cash)
+        except (TypeError, ValueError):
+            c = np.nan
+        if np.isfinite(c):
+            total += c / nav * 100.0
+    return float(total)
+
+
+def format_pin_snapshot(lots, costs, cash, asof, tickers=None):
+    """Compact pin line, e.g. AAPL 21 @ 337.02 / ... / cash $47 / as-of 2026-09-23."""
+    order = list(tickers) if tickers else (list(lots.keys()) if lots else [])
+    parts = []
+    for t in order:
+        sh = None if not lots else lots.get(t)
+        px = None if not costs else costs.get(t)
+        try:
+            sh_txt = str(int(sh)) if sh is not None else "—"
+        except (TypeError, ValueError):
+            sh_txt = "—"
+        try:
+            px_txt = "{0:.2f}".format(float(px)) if px is not None and np.isfinite(float(px)) else "—"
+        except (TypeError, ValueError):
+            px_txt = "—"
+        parts.append("{0} {1} @ {2}".format(t, sh_txt, px_txt))
+    try:
+        cash_bit = "cash ${0:.0f}".format(float(cash)) if cash is not None and np.isfinite(float(cash)) else "cash —"
+    except (TypeError, ValueError):
+        cash_bit = "cash —"
+    asof_bit = "as-of {0}".format(asof or "—")
+    return " / ".join(parts + [cash_bit, asof_bit]) if parts else "—"
+
+
+def pins_match(lots, costs, cash, asof, canon_lots, canon_costs, canon_cash, canon_asof, cost_tol=0.005):
+    """True when session lots, costs, cash, and as-of match the canonical pin."""
+    try:
+        if not lots or not costs or not canon_lots or not canon_costs:
+            return False
+        lot_keys = set(str(k) for k in lots)
+        canon_lot_keys = set(str(k) for k in canon_lots)
+        if lot_keys != canon_lot_keys:
+            return False
+        for t in canon_lot_keys:
+            if int(lots[t]) != int(canon_lots[t]):
+                return False
+        cost_keys = set(str(k) for k in costs)
+        canon_cost_keys = set(str(k) for k in canon_costs)
+        if cost_keys != canon_cost_keys:
+            return False
+        for t in canon_cost_keys:
+            if abs(float(costs[t]) - float(canon_costs[t])) > float(cost_tol):
+                return False
+        if cash is None or canon_cash is None or abs(float(cash) - float(canon_cash)) > float(cost_tol):
+            return False
+        if str(asof or "").strip() != str(canon_asof or "").strip():
+            return False
+        return True
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def consistency_row(name, expected, observed, passed):
+    return {
+        "Check": name,
+        "Expected": expected,
+        "Observed": observed,
+        "Status": CONSISTENCY_PASS if passed else CONSISTENCY_FLAG,
+    }
+
+
+def check_book_return_vs_unreal(book_ret, unreal, cost_nav, tol_pts=BOOK_RETURN_TOL_PTS):
+    expected = unreal_return_pct(unreal, cost_nav)
+    try:
+        obs = float(book_ret)
+    except (TypeError, ValueError):
+        obs = np.nan
+    ok = bool(np.isfinite(obs) and np.isfinite(expected) and abs(obs - expected) <= float(tol_pts))
+    exp_txt = "{0:.2f}%".format(expected) if np.isfinite(expected) else "—"
+    obs_txt = "{0:.2f}%".format(obs) if np.isfinite(obs) else "—"
+    return consistency_row("Book return vs Unreal / cost", exp_txt, obs_txt, ok)
+
+
+def check_weights_sum(sum_pct, target=100.0, tol_pts=WEIGHT_SUM_TOL_PTS):
+    try:
+        obs = float(sum_pct)
+    except (TypeError, ValueError):
+        obs = np.nan
+    ok = bool(np.isfinite(obs) and abs(obs - float(target)) <= float(tol_pts))
+    return consistency_row(
+        "Weights including cash sum to 100%",
+        "{0:.1f}% ± {1:.1f}".format(float(target), float(tol_pts)),
+        "{0:.2f}%".format(obs) if np.isfinite(obs) else "—",
+        ok,
+    )
+
+
+def check_pin(lots, costs, cash, asof, canon_lots, canon_costs, canon_cash, canon_asof, tickers=None):
+    expected = format_pin_snapshot(canon_lots, canon_costs, canon_cash, canon_asof, tickers=tickers)
+    observed = format_pin_snapshot(lots, costs, cash, asof, tickers=tickers or (list(canon_lots.keys()) if canon_lots else None))
+    ok = pins_match(lots, costs, cash, asof, canon_lots, canon_costs, canon_cash, canon_asof)
+    return consistency_row("Pinned lots and costs", expected, observed, ok)
+
+
+def check_tape_dates(dates):
+    """Pass when every listed panel has a date and they all agree."""
+    dates = dates or {}
+    present = {}
+    missing = []
+    for k, v in dates.items():
+        s = None if v is None else str(v).strip()
+        if not s or s in ("—", "unknown", "None"):
+            missing.append(k)
+        else:
+            present[k] = s
+    uniq = sorted(set(present.values()))
+    ok = (not missing) and (len(uniq) == 1)
+    expected = uniq[0] if len(uniq) == 1 else "same tape date on every panel"
+    bits = ["{0} {1}".format(k, present[k] if k in present else "—") for k in dates]
+    return consistency_row("Tape end date", expected, "; ".join(bits) if bits else "—", ok)
+
+
+def check_largest_drift(gauge_ticker, gauge_pts, decision_ticker, decision_pts, pts_tol=0.051):
+    """Pass when the gauge's largest-|drift| name matches the decision line, to 0.1 pt."""
+    g_t = ("" if gauge_ticker is None else str(gauge_ticker)).strip().upper()
+    d_t = ("" if decision_ticker is None else str(decision_ticker)).strip().upper()
+    try:
+        g_p = float(gauge_pts)
+    except (TypeError, ValueError):
+        g_p = np.nan
+    try:
+        d_p = float(decision_pts)
+    except (TypeError, ValueError):
+        d_p = np.nan
+    t_ok = bool(g_t) and g_t == d_t
+    p_ok = bool(np.isfinite(g_p) and np.isfinite(d_p) and (
+        abs(round(g_p, 1) - round(d_p, 1)) < 1e-9 or abs(g_p - d_p) <= float(pts_tol)
+    ))
+    ok = t_ok and p_ok
+    exp = "{0} {1:+.1f}".format(d_t, d_p) if d_t and np.isfinite(d_p) else "—"
+    obs = "{0} {1:+.2f}".format(g_t, g_p) if g_t and np.isfinite(g_p) else "—"
+    return consistency_row("Largest drift matches decision", exp, obs, ok)
+
+
+def largest_drift_from_table(df, col="Drift pts"):
+    """(ticker, drift pts) for the max absolute drift, or (None, None)."""
+    if df is None or getattr(df, "empty", True) or "Ticker" not in df.columns or col not in df.columns:
+        return None, None
+    work = df.copy()
+    work["_abs"] = pd.to_numeric(work[col], errors="coerce").abs()
+    work = work.dropna(subset=["_abs"])
+    if work.empty:
+        return None, None
+    row = work.loc[work["_abs"].idxmax()]
+    try:
+        pts = float(row[col])
+    except (TypeError, ValueError):
+        pts = np.nan
+    return str(row["Ticker"]), (pts if np.isfinite(pts) else None)
+
+
+def build_consistency_table(rows):
+    cols = ["Check", "Expected", "Observed", "Status"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(list(rows), columns=cols)
 
 
 def next_session_day(price_df, start_day):
@@ -2134,7 +2374,7 @@ def build_weekly_report_markdown(
     pin_asof=None,
     lab_rows=None,
     week_records=None,
-    version="v2.34",
+    version="v2.35",
     week_id=None,
 ):
     """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
@@ -2145,7 +2385,7 @@ def build_weekly_report_markdown(
         line = str(decision_line).strip() if decision_line else "—"
         pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
         parts = [
-            "# Weekly report card — {0}".format(version or "v2.34"),
+            "# Weekly report card — {0}".format(version or "v2.35"),
             "",
             "- Date: {0} (America/Los_Angeles)".format(day),
         ]
@@ -3322,7 +3562,7 @@ with tab5:
                     pin_asof=PINNED_SEED_ASOF,
                     lab_rows=_lab_rows,
                     week_records=_week_records,
-                    version="v2.34",
+                    version="v2.35",
                     week_id=_this_week,
                 )
                 st.download_button(
@@ -3710,6 +3950,7 @@ with tab5:
                 "is heading. Display only.".format(threshold_points(threshold_pct))
             )
 
+    bm_frame, bm_tbl, bm_note = None, None, None
     with st.expander("Book vs benchmark — display only", expanded=False):
         st.caption(
             "Display only. Benchmarks are buy-and-hold from the {0} cost lock. "
@@ -3731,6 +3972,7 @@ with tab5:
             )
             bm_frame, bm_note = build_benchmark_frame(
                 prices, bm_spy, bm_bnd, PINNED_SEED_LOTS, PINNED_SEED_CASH, PINNED_SEED_ASOF,
+                cost=PINNED_SEED_COST,
             )
             if bm_frame is None:
                 st.info("{0} The rest of the app is unaffected. Simulation only.".format(bm_note or "Benchmark data is not available."))
@@ -3747,13 +3989,68 @@ with tab5:
                     "Annualized vol %": "{:.1f}%",
                 }, na_rep="—"), use_container_width=True, hide_index=True)
                 st.caption(
+                    "Book from pinned cost; benchmarks from the {0} close (scaled to $50,000). "
                     "The 60/40 mix is buy-and-hold, no rebalancing (60 percent SPY, 40 percent BND at the start). "
                     "Gap vs book is the series return minus the book return, in percentage points; "
                     "a negative gap means the series trails the book. "
                     "Volatility uses daily returns times the square root of 252. "
-                    "Returns here start from the {0} tape close, so the book can differ a little from the Unreal-vs-cost figure "
-                    "in the Daily snapshot, and SPY is dividend-adjusted, so it can differ a little from the S&P 500 index figure there.".format(PINNED_SEED_ASOF)
+                    "SPY is dividend-adjusted, so it can differ a little from the S&P 500 index figure in the Daily snapshot.".format(PINNED_SEED_ASOF)
                 )
+
+    with st.expander("Consistency checks — display only", expanded=False):
+        st.caption(
+            "Display only. Self-checks of the app's own numbers. "
+            "Informational, not a recommendation. Not financial advice."
+        )
+        _cost_nav = pinned_cost_nav(PINNED_SEED_LOTS, PINNED_SEED_CASH, PINNED_SEED_COST)
+        _book_ret = None
+        _bm_date = None
+        if bm_tbl is not None and not getattr(bm_tbl, "empty", True) and "Series" in bm_tbl.columns:
+            _hit = bm_tbl[bm_tbl["Series"].astype(str) == "Pinned book"]
+            if not _hit.empty and "Total return %" in _hit.columns:
+                try:
+                    _book_ret = float(_hit.iloc[0]["Total return %"])
+                except (TypeError, ValueError):
+                    _book_ret = None
+            if "Tape end date" in bm_tbl.columns:
+                _bm_date = str(bm_tbl.iloc[0]["Tape end date"])
+        _tape = last_close_label(prices)
+        _wsum = weights_including_cash_pct(pos_df, show_cash, paper_nav)
+        _gauge = build_drift_gauge_table(pos_df, paper_nav, weights, threshold_pct=threshold_pct)
+        _g_t, _g_p = largest_drift_from_table(_gauge)
+        _d_t, _d_p = None, None
+        _plan_c = paper_plan_from_book(pos_df, paper_nav, weights, last_px, threshold=threshold_pct)
+        if _plan_c is not None and not getattr(_plan_c, "empty", True) and "Drift pts" in _plan_c.columns:
+            _d_t, _d_p = largest_drift_from_table(_plan_c)
+        _cons_rows = [
+            check_book_return_vs_unreal(_book_ret, paper_unreal, _cost_nav),
+            check_weights_sum(_wsum),
+            check_pin(
+                st.session_state.get("paper_seed_lots"),
+                st.session_state.get("paper_seed_cost"),
+                st.session_state.get("paper_seed_cash"),
+                st.session_state.get("paper_seed_asof"),
+                PINNED_SEED_LOTS, PINNED_SEED_COST, PINNED_SEED_CASH, PINNED_SEED_ASOF,
+                tickers=PINNED_SEED_TICKERS,
+            ),
+            check_tape_dates({
+                "Decision / Hold": _tape,
+                "Attribution": _tape,
+                "Drift gauge": _tape,
+                "Benchmark": _bm_date,
+                "Weekly report": _tape,
+            }),
+            check_largest_drift(_g_t, _g_p, _d_t, _d_p),
+        ]
+        _cons_df = build_consistency_table(_cons_rows)
+        st.dataframe(_cons_df, use_container_width=True, hide_index=True)
+        _n_flag = int((_cons_df["Status"] == CONSISTENCY_FLAG).sum()) if not _cons_df.empty else 0
+        if _n_flag:
+            st.warning(
+                "{0} self-check(s) flagged. Display only; nothing was changed. Not a ticket.".format(_n_flag)
+            )
+        else:
+            st.success("All self-checks passed. Display only.")
 
     dl1, dl2, dl3, dl4 = st.columns(4)
     with dl1:
@@ -3903,4 +4200,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.34 • book vs benchmark • simulation only")
+st.caption("v2.35 • consistency checks • simulation only")
