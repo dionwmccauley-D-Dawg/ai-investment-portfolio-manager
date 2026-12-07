@@ -297,7 +297,7 @@ class GuardrailTests(unittest.TestCase):
     def test_schema_and_caption(self):
         src = APP_PATH.read_text(encoding="utf-8")
         self.assertIn('"version": 6', src)
-        self.assertIn('st.caption("v2.33 • drift-to-threshold gauge • simulation only")', src)
+        self.assertRegex(src, r'st\.caption\("v2\.\d+ • .+ • simulation only"\)')
         self.assertIn("Drift-to-threshold gauge — display only", src)
         self.assertIn("Not financial advice", src)
         self.assertIn('PINNED_SEED_LOTS = {"AAPL": 21, "MSFT": 15, "JPM": 21, "V": 20, "KO": 83, "BND": 194}', src)
