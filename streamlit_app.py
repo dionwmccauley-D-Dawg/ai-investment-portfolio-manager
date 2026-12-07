@@ -15,8 +15,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.30", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.30")
+st.set_page_config(page_title="AI Portfolio Manager v2.31", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.31")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -1327,6 +1327,126 @@ def tape_staleness(tape_date, now=None):
     return tape_label < expected, tape_label, expected
 
 
+def next_nyse_session(day):
+    """Next NYSE session date (YYYY-MM-DD) strictly after `day`; skips weekends and full-close holidays."""
+    label = _as_date_str(day)
+    if not label:
+        return None
+    try:
+        cursor = datetime.strptime(label, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    for _ in range(14):
+        cursor = cursor + timedelta(days=1)
+        if is_nyse_trading_day(cursor):
+            return cursor.strftime("%Y-%m-%d")
+    return None
+
+
+def _close_on_date(series, day):
+    """Close on exactly `day` (YYYY-MM-DD) from a price series, or None when the tape has no print that day."""
+    if series is None or not day:
+        return None
+    try:
+        s = pd.to_numeric(series, errors="coerce").dropna()
+        if s.empty:
+            return None
+        idx = pd.to_datetime(s.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        labels = idx.strftime("%Y-%m-%d")
+        hit = s[labels == day]
+        if hit.empty:
+            return None
+        val = float(hit.iloc[-1])
+        return val if np.isfinite(val) and val > 0 else None
+    except Exception:
+        return None
+
+
+def grade_oos_entry(entry, price_s):
+    """Pure grade for one OOS log entry.
+
+    Returns None (stay pending) when the entry already has a grade, is malformed,
+    or the tape does not yet hold both the asof close and the close of the next
+    NYSE session after asof. Otherwise returns {"graded_on", "actual", "hit"}.
+    The guess is never read back into the result and never altered.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("graded_on") or entry.get("hit") in ("H", "M") or entry.get("actual"):
+        return None
+    guess = entry.get("guess")
+    if guess not in ("up", "down", "flat"):
+        return None
+    asof = _as_date_str(entry.get("asof"))
+    nxt = next_nyse_session(asof)
+    if not asof or not nxt:
+        return None
+    base = _close_on_date(price_s, asof)
+    after = _close_on_date(price_s, nxt)
+    if base is None or after is None:
+        return None
+    actual = "up" if after > base else ("down" if after < base else "flat")
+    return {"graded_on": nxt, "actual": actual, "hit": "H" if guess == actual else "M"}
+
+
+def grade_oos_log(log, price_s, ticker="MSFT"):
+    """Fill grade fields on pending entries for `ticker` in place. Returns how many were newly graded."""
+    n = 0
+    for entry in log or []:
+        if not isinstance(entry, dict) or entry.get("ticker") != ticker:
+            continue
+        g = grade_oos_entry(entry, price_s)
+        if g:
+            entry["graded_on"] = g["graded_on"]
+            entry["actual"] = g["actual"]
+            entry["hit"] = g["hit"]
+            n += 1
+    return n
+
+
+def wilson_interval(hits, n, z=1.96):
+    """Wilson score interval for a hit rate, as (low, high) fractions. None when n is 0."""
+    try:
+        n = int(n); hits = int(hits)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    hits = max(0, min(hits, n))
+    p = hits / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2.0 * n)) / denom
+    half = z * ((p * (1.0 - p) / n + z * z / (4.0 * n * n)) ** 0.5) / denom
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+LAB_MIN_GRADED = 30
+
+
+def lab_scoreboard_row(label, rows, key, pending=0, min_graded=LAB_MIN_GRADED):
+    """One scoreboard row from graded rows. `key` is the hit field ("Hit" or "hit"); only H/M count."""
+    hits = 0
+    graded = 0
+    for r in rows or []:
+        if isinstance(r, dict) and r.get(key) in ("H", "M"):
+            graded += 1
+            if r.get(key) == "H":
+                hits += 1
+    band = wilson_interval(hits, graded)
+    return {
+        "Lab": label,
+        "Hits": hits,
+        "Graded": graded,
+        "Pending": int(max(pending, 0)),
+        "Hit rate %": (100.0 * hits / graded) if graded else None,
+        "95% low %": (100.0 * band[0]) if band else None,
+        "95% high %": (100.0 * band[1]) if band else None,
+        "Too few": graded < min_graded,
+    }
+
+
 def pacific_now():
     try:
         return datetime.now(ZoneInfo("America/Los_Angeles"))
@@ -2211,14 +2331,12 @@ with tab5:
                     current_guess = "up" if nxt > 0 else ("down" if nxt < 0 else "flat")
                     tape_day = last_close_label(prices)
                     log = list(st.session_state.get("paper_oos_log") or [])
-                    # Grade any ungraded prior entry
-                    for entry in log:
-                        if entry.get("ticker") == "MSFT" and not entry.get("graded_on") and entry.get("asof") and tape_day and tape_day != entry.get("asof"):
-                            actual = "up" if last_ret > 0 else ("down" if last_ret < 0 else "flat")
-                            hit = "H" if entry.get("guess") == actual else "M"
-                            entry["graded_on"] = tape_day
-                            entry["actual"] = actual
-                            entry["hit"] = hit
+                    # v2.31: grade pending entries only when the next NYSE session close is on the tape.
+                    # Idempotent, never alters a guess, skipped on synthetic (Demo) tapes.
+                    if not str(st.session_state.get("data_source") or "").startswith("Demo"):
+                        if grade_oos_log(log, prices["MSFT"], "MSFT"):
+                            st.session_state.paper_oos_log = log
+                            save_paper_state()
                     # Store today's guess if tape is new and not already stored for this tape
                     already = any(e.get("asof") == tape_day and e.get("ticker") == "MSFT" for e in log)
                     if tape_day and tape_day != "unknown" and not already:
@@ -2249,6 +2367,46 @@ with tab5:
                     st.caption("Not enough history for MSFT direction lab.")
             else:
                 st.caption("MSFT not in current prices.")
+
+        with st.expander("Lab scoreboard — scored only", expanded=False):
+            st.caption("Scored only, never wired to tickets. Informational, not a recommendation.")
+            _lab_rows = [r for r in (st.session_state.get("paper_lab_grades") or []) if isinstance(r, dict)]
+            _lab_graded_keys = {str(r.get("Ticker")) for r in _lab_rows if r.get("Hit") in ("H", "M")}
+            _lab_pending = len([t for t in PINNED_LAB_GUESSES if t not in _lab_graded_keys])
+            _oos_rows = [r for r in (st.session_state.get("paper_oos_log") or []) if isinstance(r, dict)]
+            _oos_pending = len([r for r in _oos_rows if r.get("hit") not in ("H", "M")])
+            _sb = [
+                lab_scoreboard_row("Direction lab (graded batch in backup)", _lab_rows, "Hit", pending=_lab_pending),
+                lab_scoreboard_row("MSFT OOS log", _oos_rows, "hit", pending=_oos_pending),
+            ]
+            _sb_df = pd.DataFrame([{k: v for k, v in r.items() if k != "Too few"} for r in _sb])
+            st.dataframe(
+                _sb_df.style.format(
+                    {"Hit rate %": "{:.0f}", "95% low %": "{:.0f}", "95% high %": "{:.0f}"}, na_rep="n/a"
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            for _r in _sb:
+                if _r["Graded"] == 0:
+                    st.caption("{0}: no graded sessions yet — too few sessions to judge.".format(_r["Lab"]))
+                elif _r["Too few"]:
+                    st.caption(
+                        "{0}: {1} of {2} graded ({3:.0f} to {4:.0f} percent, Wilson 95 percent band) — "
+                        "too few sessions to judge. Coin flip is 50.".format(
+                            _r["Lab"], _r["Hits"], _r["Graded"], _r["95% low %"], _r["95% high %"]
+                        )
+                    )
+                else:
+                    st.caption(
+                        "{0}: {1} of {2} graded ({3:.0f} to {4:.0f} percent, Wilson 95 percent band). Coin flip is 50.".format(
+                            _r["Lab"], _r["Hits"], _r["Graded"], _r["95% low %"], _r["95% high %"]
+                        )
+                    )
+            st.caption(
+                "Pending = guesses stored but not yet graded. Graded fewer than {0} sessions is treated as too few to judge. "
+                "Simulation only. Not financial advice.".format(LAB_MIN_GRADED)
+            )
 
         with st.expander("Phase 7 mean-reversion lab — CLOSED, not a ticket", expanded=False):
             st.caption(
@@ -2794,4 +2952,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.30 • attribution + risk contribution • simulation only")
+st.caption("v2.31 • OOS grader + lab scoreboard • simulation only")
