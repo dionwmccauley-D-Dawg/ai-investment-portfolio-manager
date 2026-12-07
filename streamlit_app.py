@@ -16,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.33", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.33")
+st.set_page_config(page_title="AI Portfolio Manager v2.34", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.34")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -1280,6 +1280,160 @@ def build_drift_gauge_figure(gauge_df, threshold_pct=0.05):
     return fig
 
 
+def first_index_on_or_after(index, start_day):
+    """Position of the first date on or after start_day (weekend/holiday safe). None if none."""
+    try:
+        idx = pd.to_datetime(index)
+        start = pd.Timestamp(start_day).normalize()
+        hits = np.where(idx.normalize() >= start)[0]
+        return int(hits[0]) if len(hits) else None
+    except Exception:
+        return None
+
+
+def normalize_to_base(series, base=50000.0):
+    """Scale a value or price series so its first point equals base."""
+    if series is None or getattr(series, "empty", True):
+        return None
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    if s.empty or not np.isfinite(s.iloc[0]) or float(s.iloc[0]) == 0:
+        return None
+    return s * (float(base) / float(s.iloc[0]))
+
+
+def book_value_series(price_df, lots, cash):
+    """Pinned book value by day: sum(lots x close) + cash. None if any lot name is missing."""
+    if price_df is None or getattr(price_df, "empty", True) or not lots:
+        return None
+    names = [str(t) for t in lots]
+    if any(t not in price_df.columns for t in names):
+        return None
+    px = price_df[names].apply(pd.to_numeric, errors="coerce")
+    val = sum(px[t] * float(lots[t]) for t in names) + float(cash or 0.0)
+    return val.dropna()
+
+
+def blend_buy_and_hold(spy, bnd, w_spy=0.6, base=50000.0):
+    """Buy-and-hold mix: shares are bought once at the first date and never rebalanced."""
+    if spy is None or bnd is None:
+        return None
+    both = pd.concat([spy.rename("spy"), bnd.rename("bnd")], axis=1).dropna()
+    if both.empty:
+        return None
+    s0 = float(both["spy"].iloc[0]); b0 = float(both["bnd"].iloc[0])
+    if s0 <= 0 or b0 <= 0:
+        return None
+    sh_spy = float(base) * float(w_spy) / s0
+    sh_bnd = float(base) * (1.0 - float(w_spy)) / b0
+    return sh_spy * both["spy"] + sh_bnd * both["bnd"]
+
+
+def total_return_pct(series):
+    if series is None or len(series) < 2:
+        return np.nan
+    a = float(series.iloc[0]); b = float(series.iloc[-1])
+    if a == 0 or not np.isfinite(a) or not np.isfinite(b):
+        return np.nan
+    return (b / a - 1.0) * 100.0
+
+
+def max_drawdown_pct(series):
+    """Worst peak-to-trough fall as a negative percent (0.0 if never below a prior peak)."""
+    if series is None or len(series) < 2:
+        return np.nan
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    if len(s) < 2:
+        return np.nan
+    dd = s / s.cummax() - 1.0
+    return float(dd.min()) * 100.0
+
+
+def annualized_vol_pct(series, periods=252):
+    """Std of daily simple returns (ddof=1) x sqrt(periods), in percent."""
+    if series is None or len(series) < 3:
+        return np.nan
+    r = pd.to_numeric(series, errors="coerce").pct_change().dropna()
+    if len(r) < 2:
+        return np.nan
+    return float(r.std(ddof=1)) * float(np.sqrt(periods)) * 100.0
+
+
+def build_benchmark_frame(price_df, spy, bnd, lots, cash, start_day, base=50000.0):
+    """Book, SPY, and 60/40 on shared dates from the first close on or after start_day.
+
+    Every line is scaled to base at the start. Returns (frame, message). The frame is
+    None, with a plain message, when anything needed is missing. Never raises.
+    """
+    try:
+        if spy is None or getattr(spy, "empty", True):
+            return None, "SPY data is not available right now."
+        if bnd is None or getattr(bnd, "empty", True):
+            return None, "BND data is not available right now."
+        book = book_value_series(price_df, lots, cash)
+        if book is None or book.empty:
+            return None, "The pinned book names are not all on the price tape."
+        book.index = pd.to_datetime(book.index)
+        spy = pd.to_numeric(spy, errors="coerce").dropna(); spy.index = pd.to_datetime(spy.index)
+        bnd = pd.to_numeric(bnd, errors="coerce").dropna(); bnd.index = pd.to_datetime(bnd.index)
+        common = book.index.intersection(spy.index).intersection(bnd.index).sort_values()
+        pos = first_index_on_or_after(common, start_day)
+        if pos is None or len(common) - pos < 2:
+            return None, "Not enough shared history on or after {0}.".format(start_day)
+        common = common[pos:]
+        book = book.loc[common]; spy = spy.loc[common]; bnd = bnd.loc[common]
+        mix = blend_buy_and_hold(spy, bnd, 0.6, base)
+        frame = pd.DataFrame({
+            "Pinned book": normalize_to_base(book, base),
+            "SPY buy-and-hold": normalize_to_base(spy, base),
+            "60/40 SPY/BND": mix,
+        })
+        if frame.isna().any().any():
+            return None, "Benchmark series could not be aligned."
+        return frame, ""
+    except Exception:
+        return None, "Benchmark comparison could not be built."
+
+
+def benchmark_summary_table(frame, book_col="Pinned book"):
+    """One row per series: end value, total return, gap vs book, max drawdown, vol, tape end date."""
+    cols = ["Series", "End value", "Total return %", "Gap vs book (pts)",
+            "Max drawdown %", "Annualized vol %", "Tape end date"]
+    if frame is None or getattr(frame, "empty", True) or book_col not in frame.columns:
+        return pd.DataFrame(columns=cols)
+    book_ret = total_return_pct(frame[book_col])
+    end_day = pd.Timestamp(frame.index[-1]).strftime("%Y-%m-%d")
+    rows = []
+    for c in frame.columns:
+        ret = total_return_pct(frame[c])
+        rows.append({
+            "Series": c,
+            "End value": float(frame[c].iloc[-1]),
+            "Total return %": ret,
+            "Gap vs book (pts)": 0.0 if c == book_col else ret - book_ret,
+            "Max drawdown %": max_drawdown_pct(frame[c]),
+            "Annualized vol %": annualized_vol_pct(frame[c]),
+            "Tape end date": end_day,
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
+def build_benchmark_figure(frame):
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    fig = go.Figure()
+    for c in frame.columns:
+        fig.add_trace(go.Scatter(
+            x=list(frame.index), y=[float(v) for v in frame[c]], mode="lines", name=str(c),
+            hovertemplate="%{x|%Y-%m-%d}: $%{y:,.0f}<extra>" + str(c) + "</extra>",
+        ))
+    fig.update_layout(
+        title="Value of $50,000 from the cost lock",
+        yaxis_title="Value ($)", xaxis_title="",
+        height=360, margin=dict(t=50, b=40, l=60, r=20),
+        legend=dict(orientation="h", y=-0.2),
+    )
+    return fig
+
 
 def next_session_day(price_df, start_day):
     try:
@@ -1980,7 +2134,7 @@ def build_weekly_report_markdown(
     pin_asof=None,
     lab_rows=None,
     week_records=None,
-    version="v2.33",
+    version="v2.34",
     week_id=None,
 ):
     """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
@@ -1991,7 +2145,7 @@ def build_weekly_report_markdown(
         line = str(decision_line).strip() if decision_line else "—"
         pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
         parts = [
-            "# Weekly report card — {0}".format(version or "v2.33"),
+            "# Weekly report card — {0}".format(version or "v2.34"),
             "",
             "- Date: {0} (America/Los_Angeles)".format(day),
         ]
@@ -3168,7 +3322,7 @@ with tab5:
                     pin_asof=PINNED_SEED_ASOF,
                     lab_rows=_lab_rows,
                     week_records=_week_records,
-                    version="v2.33",
+                    version="v2.34",
                     week_id=_this_week,
                 )
                 st.download_button(
@@ -3556,6 +3710,51 @@ with tab5:
                 "is heading. Display only.".format(threshold_points(threshold_pct))
             )
 
+    with st.expander("Book vs benchmark — display only", expanded=False):
+        st.caption(
+            "Display only. Benchmarks are buy-and-hold from the {0} cost lock. "
+            "Past performance does not predict future results. "
+            "Informational, not a recommendation. Not financial advice.".format(PINNED_SEED_ASOF)
+        )
+        if str(st.session_state.get("data_source", "")).startswith("Demo"):
+            st.info("Synthetic demo prices are loaded, so the benchmark comparison is skipped. Simulation only.")
+        elif not use_pin:
+            st.info("This panel compares the pinned Medium book only. Simulation only.")
+        else:
+            try:
+                bm_px, bm_ok, bm_msg, _bm_dropped = fetch_yfinance_prices(("SPY", "BND"), backtest_years)
+            except Exception:
+                bm_px, bm_ok = None, False
+            bm_spy = bm_px["SPY"] if (bm_ok and bm_px is not None and "SPY" in bm_px.columns) else None
+            bm_bnd = prices["BND"] if "BND" in prices.columns else (
+                bm_px["BND"] if (bm_ok and bm_px is not None and "BND" in bm_px.columns) else None
+            )
+            bm_frame, bm_note = build_benchmark_frame(
+                prices, bm_spy, bm_bnd, PINNED_SEED_LOTS, PINNED_SEED_CASH, PINNED_SEED_ASOF,
+            )
+            if bm_frame is None:
+                st.info("{0} The rest of the app is unaffected. Simulation only.".format(bm_note or "Benchmark data is not available."))
+            else:
+                bm_fig = build_benchmark_figure(bm_frame)
+                if bm_fig is not None:
+                    st.plotly_chart(bm_fig, use_container_width=True)
+                bm_tbl = benchmark_summary_table(bm_frame)
+                st.dataframe(bm_tbl.style.format({
+                    "End value": "${:,.0f}",
+                    "Total return %": "{:+.2f}%",
+                    "Gap vs book (pts)": "{:+.2f}",
+                    "Max drawdown %": "{:.2f}%",
+                    "Annualized vol %": "{:.1f}%",
+                }, na_rep="—"), use_container_width=True, hide_index=True)
+                st.caption(
+                    "The 60/40 mix is buy-and-hold, no rebalancing (60 percent SPY, 40 percent BND at the start). "
+                    "Gap vs book is the series return minus the book return, in percentage points; "
+                    "a negative gap means the series trails the book. "
+                    "Volatility uses daily returns times the square root of 252. "
+                    "Returns here start from the {0} tape close, so the book can differ a little from the Unreal-vs-cost figure "
+                    "in the Daily snapshot, and SPY is dividend-adjusted, so it can differ a little from the S&P 500 index figure there.".format(PINNED_SEED_ASOF)
+                )
+
     dl1, dl2, dl3, dl4 = st.columns(4)
     with dl1:
         snap = pd.DataFrame({"Ticker": list(weights.keys()), "Weight": list(weights.values())})
@@ -3704,4 +3903,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.33 • drift-to-threshold gauge • simulation only")
+st.caption("v2.34 • book vs benchmark • simulation only")
