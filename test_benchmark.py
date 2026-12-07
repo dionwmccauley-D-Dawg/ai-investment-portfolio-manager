@@ -17,6 +17,7 @@ APP_PATH = Path(__file__).resolve().parent / "streamlit_app.py"
 HELPER_NAMES = {
     "first_index_on_or_after",
     "normalize_to_base",
+    "pinned_cost_nav",
     "book_value_series",
     "blend_buy_and_hold",
     "total_return_pct",
@@ -57,6 +58,7 @@ H = load_helpers()
 first_index_on_or_after = H["first_index_on_or_after"]
 normalize_to_base = H["normalize_to_base"]
 book_value_series = H["book_value_series"]
+pinned_cost_nav = H["pinned_cost_nav"]
 blend_buy_and_hold = H["blend_buy_and_hold"]
 total_return_pct = H["total_return_pct"]
 max_drawdown_pct = H["max_drawdown_pct"]
@@ -66,6 +68,9 @@ benchmark_summary_table = H["benchmark_summary_table"]
 build_benchmark_figure = H["build_benchmark_figure"]
 
 LOTS = {"AAPL": 21, "MSFT": 15, "JPM": 21, "V": 20, "KO": 83, "BND": 194}
+COST = {"AAPL": 337.02, "MSFT": 500.59, "JPM": 337.53, "V": 361.52, "KO": 88.09, "BND": 70.81}
+CASH = 47.0
+BASIS = sum(COST[t] * LOTS[t] for t in LOTS) + CASH  # 50000.41
 
 
 def days(n, start="2026-09-21"):
@@ -119,12 +124,29 @@ class ReturnDrawdownVolTests(unittest.TestCase):
 
 
 class BookAndMixTests(unittest.TestCase):
+    def test_pinned_cost_nav_is_50000_41(self):
+        self.assertAlmostEqual(pinned_cost_nav(LOTS, CASH, COST), 50000.41, places=2)
+        self.assertAlmostEqual(pinned_cost_nav(LOTS, CASH, COST), BASIS, places=10)
+        self.assertIsNone(pinned_cost_nav(LOTS, CASH, {k: COST[k] for k in COST if k != "KO"}))
+
     def test_book_equals_lots_times_price_plus_cash(self):
         px = tape(3)
         val = book_value_series(px, LOTS, 47.0)
         row = px.iloc[1]
         expected = sum(row[t] * LOTS[t] for t in LOTS) + 47.0
         self.assertAlmostEqual(float(val.iloc[1]), expected, places=8)
+
+    def test_day0_uses_pinned_cost_not_that_days_close(self):
+        px = tape(6, "2026-09-21")
+        val = book_value_series(px, LOTS, CASH, cost=COST, start_day="2026-09-23")
+        pos = first_index_on_or_after(px.index, "2026-09-23")
+        self.assertEqual(pd.Timestamp(val.index[pos]), pd.Timestamp("2026-09-23"))
+        self.assertAlmostEqual(float(val.iloc[pos]), BASIS, places=8)
+        close_nav = sum(float(px.iloc[pos][t]) * LOTS[t] for t in LOTS) + CASH
+        self.assertNotAlmostEqual(close_nav, BASIS, places=2)
+        nxt = pos + 1
+        mark = sum(float(px.iloc[nxt][t]) * LOTS[t] for t in LOTS) + CASH
+        self.assertAlmostEqual(float(val.iloc[nxt]), mark, places=8)
 
     def test_book_missing_name_returns_none(self):
         px = tape(3).drop(columns=["KO"])
@@ -165,7 +187,7 @@ class StartDateTests(unittest.TestCase):
     def test_frame_starts_on_or_after_weekend_lock(self):
         px = tape(8, "2026-09-21")
         spy = pd.Series(np.linspace(600, 620, 8), index=px.index)
-        frame, msg = build_benchmark_frame(px, spy, px["BND"], LOTS, 47.0, "2026-09-26")  # Saturday
+        frame, msg = build_benchmark_frame(px, spy, px["BND"], LOTS, 47.0, "2026-09-26", cost=COST)  # Saturday
         self.assertIsNotNone(frame, msg)
         self.assertEqual(frame.index[0], pd.Timestamp("2026-09-28"))
 
@@ -174,38 +196,48 @@ class FrameAndGracefulTests(unittest.TestCase):
     def _frame(self):
         px = tape(8, "2026-09-21")
         spy = pd.Series(np.linspace(600, 630, 8), index=px.index)
-        frame, msg = build_benchmark_frame(px, spy, px["BND"], LOTS, 47.0, "2026-09-23")
+        frame, msg = build_benchmark_frame(px, spy, px["BND"], LOTS, 47.0, "2026-09-23", cost=COST)
         self.assertIsNotNone(frame, msg)
         return px, spy, frame
 
-    def test_all_series_start_at_50k_on_lock_date(self):
+    def test_book_starts_at_pinned_cost_benchmarks_at_50k(self):
         _, _, frame = self._frame()
         self.assertEqual(frame.index[0], pd.Timestamp("2026-09-23"))
-        for c in frame.columns:
-            self.assertAlmostEqual(float(frame[c].iloc[0]), 50000.0, places=6)
+        self.assertAlmostEqual(float(frame["Pinned book"].iloc[0]), BASIS, places=6)
+        self.assertAlmostEqual(float(frame["SPY buy-and-hold"].iloc[0]), 50000.0, places=6)
+        self.assertAlmostEqual(float(frame["60/40 SPY/BND"].iloc[0]), 50000.0, places=6)
 
-    def test_book_return_matches_unscaled_value_ratio(self):
+    def test_book_end_return_equals_unreal_over_cost_basis(self):
         px, _, frame = self._frame()
-        raw = book_value_series(px, LOTS, 47.0)
-        raw = raw.loc[frame.index]
-        expected = (raw.iloc[-1] / raw.iloc[0] - 1.0) * 100.0
+        end = sum(float(px.loc[frame.index[-1], t]) * LOTS[t] for t in LOTS) + CASH
+        unreal = end - BASIS
+        expected = unreal / BASIS * 100.0
+        self.assertAlmostEqual(float(frame["Pinned book"].iloc[0]), BASIS, places=8)
+        self.assertAlmostEqual(float(frame["Pinned book"].iloc[-1]), end, places=8)
         self.assertAlmostEqual(total_return_pct(frame["Pinned book"]), expected, places=8)
 
     def test_missing_spy_is_graceful(self):
         px = tape(8)
         for bad in (None, pd.Series([], dtype=float)):
-            frame, msg = build_benchmark_frame(px, bad, px["BND"], LOTS, 47.0, "2026-09-23")
+            frame, msg = build_benchmark_frame(px, bad, px["BND"], LOTS, 47.0, "2026-09-23", cost=COST)
             self.assertIsNone(frame)
             self.assertIn("SPY", msg)
+
+    def test_missing_cost_is_graceful(self):
+        px = tape(8)
+        spy = pd.Series(np.linspace(600, 630, 8), index=px.index)
+        frame, msg = build_benchmark_frame(px, spy, px["BND"], LOTS, 47.0, "2026-09-23")
+        self.assertIsNone(frame)
+        self.assertIn("cost", msg.lower())
 
     def test_missing_pinned_name_and_no_overlap_are_graceful(self):
         px = tape(8)
         spy = pd.Series(np.linspace(600, 630, 8), index=px.index)
-        frame, msg = build_benchmark_frame(px.drop(columns=["V"]), spy, px["BND"], LOTS, 47.0, "2026-09-23")
+        frame, msg = build_benchmark_frame(px.drop(columns=["V"]), spy, px["BND"], LOTS, 47.0, "2026-09-23", cost=COST)
         self.assertIsNone(frame)
         self.assertTrue(msg)
         late = pd.Series([600.0, 601.0], index=pd.to_datetime(["2027-01-04", "2027-01-05"]))
-        frame, msg = build_benchmark_frame(px, late, px["BND"], LOTS, 47.0, "2026-09-23")
+        frame, msg = build_benchmark_frame(px, late, px["BND"], LOTS, 47.0, "2026-09-23", cost=COST)
         self.assertIsNone(frame)
         self.assertTrue(msg)
 
@@ -245,7 +277,8 @@ class GuardrailTests(unittest.TestCase):
     def test_schema_caption_and_panel(self):
         src = APP_PATH.read_text(encoding="utf-8")
         self.assertIn('"version": 6', src)
-        self.assertIn('st.caption("v2.34 • book vs benchmark • simulation only")', src)
+        self.assertRegex(src, r'st\.caption\("v2\.\d+ • .+ • simulation only"\)')
+        self.assertIn("Book from pinned cost", src)
         self.assertIn("Book vs benchmark — display only", src)
         self.assertIn("buy-and-hold, no rebalancing", src)
         self.assertIn("Not financial advice", src)
