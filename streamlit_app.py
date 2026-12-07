@@ -16,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.32", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.32")
+st.set_page_config(page_title="AI Portfolio Manager v2.33", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.33")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -1090,11 +1090,194 @@ def paper_plan_from_book(pos_df, paper_nav, weight_map, last_px, threshold=None)
     return plan.sort_values("_abs", ascending=False).drop(columns=["_abs"]).reset_index(drop=True)
 
 
+def threshold_points(threshold_pct):
+    """Sidebar threshold as points (0.05 -> 5.0). Defaults to 5 when unset."""
+    if threshold_pct is None or not np.isfinite(threshold_pct):
+        return 5.0
+    return float(threshold_pct) * 100.0
 
 
+def drift_room_pts(drift_pts, threshold_pct):
+    """Points of room left before |drift| reaches the rebalance line."""
+    thresh = threshold_points(threshold_pct)
+    if drift_pts is None or not np.isfinite(drift_pts):
+        return np.nan
+    return thresh - abs(float(drift_pts))
 
 
+def price_move_to_weight_line(h, T, w_line):
+    """Fractional price move x of this holding alone so its weight becomes w_line.
 
+    Solves (h(1+x))/(T + h*x) = w_line, with other prices unchanged.
+    Returns None when unreachable or undefined (zero holding, non-finite
+    inputs, or a line this holding cannot reach).
+    """
+    try:
+        h = float(h)
+        T = float(T)
+        w_line = float(w_line)
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(h) and np.isfinite(T) and np.isfinite(w_line)):
+        return None
+    if h <= 0 or T <= 0:
+        return None
+    # With other prices fixed, weight lives in (0, 1) as x goes from -1 to +inf,
+    # except when h == T (the holding is the whole book and weight stays 1).
+    if (T - h) <= 1e-12 * max(T, 1.0):
+        return None
+    if w_line <= 0 or w_line >= 1:
+        return None
+    denom = h * (1.0 - w_line)
+    if abs(denom) < 1e-18:
+        return None
+    x = (w_line * T - h) / denom
+    if not np.isfinite(x) or x <= -1.0 + 1e-12:
+        return None
+    return float(x)
+
+
+def price_move_to_drift_threshold(h, T, w_star, threshold_pct, side):
+    """Fractional price move that sets drift to +threshold or -threshold.
+
+    side >= 0 selects the upper (overweight) line; side < 0 the lower line.
+    """
+    try:
+        w_star = float(w_star)
+        thresh = float(threshold_pct) if threshold_pct is not None and np.isfinite(threshold_pct) else 0.05
+        s = 1.0 if float(side) >= 0 else -1.0
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(w_star) or not np.isfinite(thresh):
+        return None
+    return price_move_to_weight_line(h, T, w_star + s * thresh)
+
+
+def price_move_toward_drift_line(h, T, w_star, threshold_pct, drift_pts):
+    """Price move in the direction current drift is heading.
+
+    Positive or zero drift heads toward the upper line; negative toward the lower.
+    """
+    if drift_pts is None or not np.isfinite(drift_pts):
+        return None
+    side = 1.0 if float(drift_pts) >= 0 else -1.0
+    return price_move_to_drift_threshold(h, T, w_star, threshold_pct, side)
+
+
+def build_drift_gauge_table(pos_df, paper_nav, weight_map, threshold_pct=0.05):
+    """Per-holding drift, room to the threshold, and approximate price move.
+
+    Drift is the same as paper_plan_from_book / attribution: current % of
+    paper NAV minus target %. Room is threshold points minus |drift|.
+    The approximate price move is the percent change in this holding alone
+    that would push drift to the same-sign threshold line. Sorted by room
+    remaining, smallest first. Display only — no tickets.
+    """
+    cols = [
+        "Ticker", "Weight now %", "Target %", "Drift pts",
+        "Room remaining pts", "Approx. price move %",
+        "Move to +thr %", "Move to −thr %",
+    ]
+    nav = float(paper_nav) if paper_nav is not None and np.isfinite(paper_nav) else 0.0
+    thresh = float(threshold_pct) if threshold_pct is not None and np.isfinite(threshold_pct) else 0.05
+    names = []
+    pos_map = {}
+    if pos_df is not None and not getattr(pos_df, "empty", True) and "Ticker" in pos_df.columns:
+        for _, row in pos_df.iterrows():
+            t = str(row["Ticker"])
+            if t == "Cash":
+                continue
+            if t not in pos_map:
+                names.append(t)
+            pos_map[t] = row
+    for t, w in (weight_map or {}).items():
+        if float(w) > 0 and str(t) not in pos_map and str(t) not in names:
+            names.append(str(t))
+    rows = []
+    for t in names:
+        pos = pos_map.get(t)
+        mv = 0.0
+        if pos is not None:
+            raw_mv = pos.get("Market value")
+            if raw_mv is not None and np.isfinite(raw_mv):
+                mv = float(raw_mv)
+            if "Paper %" in pos and pos["Paper %"] is not None and np.isfinite(pos["Paper %"]):
+                cur = float(pos["Paper %"])
+            else:
+                cur = (mv / nav * 100.0) if nav > 0 else 0.0
+        else:
+            cur = 0.0
+        w_star = float((weight_map or {}).get(t, 0.0) or 0.0)
+        tgt = w_star * 100.0
+        drift = cur - tgt
+        room = drift_room_pts(drift, thresh)
+        move = price_move_toward_drift_line(mv, nav, w_star, thresh, drift)
+        move_up = price_move_to_drift_threshold(mv, nav, w_star, thresh, 1.0)
+        move_dn = price_move_to_drift_threshold(mv, nav, w_star, thresh, -1.0)
+        rows.append({
+            "Ticker": t,
+            "Weight now %": cur,
+            "Target %": tgt,
+            "Drift pts": drift,
+            "Room remaining pts": room,
+            "Approx. price move %": (move * 100.0) if move is not None else np.nan,
+            "Move to +thr %": (move_up * 100.0) if move_up is not None else np.nan,
+            "Move to −thr %": (move_dn * 100.0) if move_dn is not None else np.nan,
+        })
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(rows, columns=cols)
+    out["_room"] = pd.to_numeric(out["Room remaining pts"], errors="coerce")
+    out["_abs"] = pd.to_numeric(out["Drift pts"], errors="coerce").abs()
+    out = out.sort_values(["_room", "_abs", "Ticker"], ascending=[True, False, True], na_position="last")
+    return out.drop(columns=["_room", "_abs"]).reset_index(drop=True)
+
+
+def build_drift_gauge_figure(gauge_df, threshold_pct=0.05):
+    """Horizontal bars of drift vs the ±threshold lines. Closest (least room) at the top."""
+    if gauge_df is None or getattr(gauge_df, "empty", True) or "Ticker" not in gauge_df.columns:
+        return None
+    work = gauge_df.copy()
+    if "Drift pts" not in work.columns:
+        return None
+    thresh_pts = threshold_points(threshold_pct)
+    tickers = [str(t) for t in work["Ticker"].tolist()]
+    drifts = pd.to_numeric(work["Drift pts"], errors="coerce").tolist()
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=drifts,
+        y=tickers,
+        orientation="h",
+        marker_color="#4C78A8",
+        name="Drift (pts)",
+        hovertemplate="%{y}: %{x:+.2f} pts<extra></extra>",
+    ))
+    fig.add_vline(
+        x=float(thresh_pts),
+        line_dash="dash",
+        line_color="#C44E52",
+        annotation_text="+{0:.0f} pts".format(thresh_pts),
+        annotation_position="top right",
+    )
+    fig.add_vline(
+        x=float(-thresh_pts),
+        line_dash="dash",
+        line_color="#C44E52",
+        annotation_text="−{0:.0f} pts".format(thresh_pts),
+        annotation_position="top left",
+    )
+    fig.update_layout(
+        title="Drift vs rebalance threshold",
+        xaxis_title="Drift (points)",
+        yaxis_title="",
+        height=max(220, 40 * len(tickers) + 80),
+        margin=dict(t=50, b=40, l=60, r=20),
+        showlegend=False,
+        bargap=0.25,
+    )
+    fig.update_yaxes(autorange="reversed")
+    fig.update_xaxes(zeroline=True, zerolinecolor="#888")
+    return fig
 
 
 
@@ -1797,7 +1980,7 @@ def build_weekly_report_markdown(
     pin_asof=None,
     lab_rows=None,
     week_records=None,
-    version="v2.32",
+    version="v2.33",
     week_id=None,
 ):
     """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
@@ -1808,7 +1991,7 @@ def build_weekly_report_markdown(
         line = str(decision_line).strip() if decision_line else "—"
         pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
         parts = [
-            "# Weekly report card — {0}".format(version or "v2.32"),
+            "# Weekly report card — {0}".format(version or "v2.33"),
             "",
             "- Date: {0} (America/Los_Angeles)".format(day),
         ]
@@ -2985,7 +3168,7 @@ with tab5:
                     pin_asof=PINNED_SEED_ASOF,
                     lab_rows=_lab_rows,
                     week_records=_week_records,
-                    version="v2.32",
+                    version="v2.33",
                     week_id=_this_week,
                 )
                 st.download_button(
@@ -3342,6 +3525,37 @@ with tab5:
                     )
             st.caption("Informational only, not a recommendation.")
 
+    with st.expander("Drift-to-threshold gauge — display only", expanded=False):
+        st.caption(
+            "Display only. Approximate, assumes other prices unchanged. "
+            "Informational, not a recommendation. Not financial advice."
+        )
+        gauge_df = build_drift_gauge_table(pos_df, paper_nav, weights, threshold_pct=threshold_pct)
+        if gauge_df is None or getattr(gauge_df, "empty", True):
+            st.caption("No holdings to gauge yet. Simulation only.")
+        else:
+            gauge_fig = build_drift_gauge_figure(gauge_df, threshold_pct)
+            if gauge_fig is not None:
+                st.plotly_chart(gauge_fig, use_container_width=True)
+            show_cols = [
+                "Ticker", "Weight now %", "Target %", "Drift pts",
+                "Room remaining pts", "Approx. price move %",
+            ]
+            show_df = gauge_df[show_cols].copy() if all(c in gauge_df.columns for c in show_cols) else gauge_df
+            fmt_g = show_df.style.format({
+                "Weight now %": "{:.1f}%",
+                "Target %": "{:.1f}%",
+                "Drift pts": "{:+.2f}",
+                "Room remaining pts": "{:.2f}",
+                "Approx. price move %": "{:+.1f}%",
+            }, na_rep="—")
+            st.dataframe(fmt_g, use_container_width=True, hide_index=True)
+            st.caption(
+                "Approx. price move is the change in that holding alone that would "
+                "push its drift to the {0:.0f}-point line in the direction the drift "
+                "is heading. Display only.".format(threshold_points(threshold_pct))
+            )
+
     dl1, dl2, dl3, dl4 = st.columns(4)
     with dl1:
         snap = pd.DataFrame({"Ticker": list(weights.keys()), "Weight": list(weights.values())})
@@ -3490,4 +3704,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.32 • weekly report card • simulation only")
+st.caption("v2.33 • drift-to-threshold gauge • simulation only")

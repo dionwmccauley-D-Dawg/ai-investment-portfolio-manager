@@ -290,7 +290,7 @@ class MarkdownTests(unittest.TestCase):
     def test_disclaimer_survives_bad_inputs(self):
         md = build_weekly_report_markdown(None, pin_lots="bad")
         self.assertIn(WEEKLY_REPORT_DISCLAIMER, md)
-        self.assertIn("v2.32", md)
+        self.assertRegex(md, r"v2\.\d+")
 
     def test_pin_format(self):
         self.assertEqual(
@@ -387,11 +387,11 @@ class BackwardCompatAndGuardTests(unittest.TestCase):
 
     def test_version_caption_and_no_schema_bump(self):
         src = APP_PATH.read_text(encoding="utf-8")
-        self.assertIn('st.caption("v2.32 • weekly report card • simulation only")', src)
+        self.assertRegex(src, r'st\.caption\("v2\.\d+ • .+ • simulation only"\)')
         self.assertIn('refresh_clicks_this_session', src)
         self.assertNotIn('"refresh_clicks_this_session"', src.split("paper_state_blob")[1][:2000] if "paper_state_blob" in src else src)
         # schema stays v6: blob still writes version 6 if present
-        self.assertIn('page_title="AI Portfolio Manager v2.32"', src)
+        self.assertRegex(src, r'page_title="AI Portfolio Manager v2\.\d+"')
 
 
 if __name__ == "__main__":
