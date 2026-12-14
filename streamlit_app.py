@@ -16,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.35", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.35")
+st.set_page_config(page_title="AI Portfolio Manager v2.36", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.36")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -404,6 +404,206 @@ def apply_optional_backup_fields(data):
     ts = data.get("last_refresh_at")
     if isinstance(ts, str) and ts.strip():
         st.session_state.last_refresh_at = ts.strip()
+
+
+# v2.36: history merge from backups. Pure helpers; only add OOS log, decision history and
+# lab grades (all scored-only / display-only). Never touch the pin, cash, costs, ledger or tickets.
+DECISION_HISTORY_CAP = 60
+
+
+def oos_entry_is_graded(e):
+    """True when an OOS log entry already carries a grade (hit H/M or graded_on set)."""
+    if not isinstance(e, dict):
+        return False
+    return e.get("hit") in ("H", "M") or bool(e.get("graded_on"))
+
+
+def _oos_merge_key(e):
+    if not isinstance(e, dict):
+        return None
+    asof = _as_date_str(e.get("asof"))
+    ticker = str(e.get("ticker") or "").strip().upper()
+    if not asof or not ticker:
+        return None
+    return (asof, ticker)
+
+
+def merge_oos_logs(current, incoming):
+    """Union two OOS logs, deduped by (asof, ticker).
+
+    A graded copy wins over a pending one. If both are graded, or both pending, the current
+    copy is kept. If the stored guesses differ for the same key, the current copy is kept and
+    the key is counted as a conflict (a guess is never rewritten). Malformed rows are skipped.
+    Returns (merged_sorted_by_asof, stats). Inputs are not mutated.
+    """
+    stats = {"added": 0, "upgraded": 0, "conflicts": 0, "skipped": 0}
+    merged = {}
+    order = []
+    for e in current if isinstance(current, list) else []:
+        key = _oos_merge_key(e)
+        if key is None:
+            stats["skipped"] += 1
+            continue
+        if key not in merged:
+            merged[key] = dict(e)
+            order.append(key)
+    for e in incoming if isinstance(incoming, list) else []:
+        key = _oos_merge_key(e)
+        if key is None:
+            stats["skipped"] += 1
+            continue
+        if key not in merged:
+            merged[key] = dict(e)
+            order.append(key)
+            stats["added"] += 1
+            continue
+        cur = merged[key]
+        if str(cur.get("guess") or "") != str(e.get("guess") or ""):
+            stats["conflicts"] += 1
+            continue
+        if not oos_entry_is_graded(cur) and oos_entry_is_graded(e):
+            merged[key] = dict(e)
+            stats["upgraded"] += 1
+    out = [merged[k] for k in sorted(order, key=lambda k: (k[0], k[1]))]
+    return out, stats
+
+
+def merge_decisions(current, incoming):
+    """Union two decision histories, deduped by exact (date, line). Sorted by date, stable.
+
+    Returns (merged, added_count). Inputs are not mutated.
+    """
+    seen = set()
+    out = []
+    added = 0
+    for source, rows in (("cur", current), ("inc", incoming)):
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            day = str(row.get("date") or "")
+            line = str(row.get("line") or "")
+            if not day and not line:
+                continue
+            key = (day, line)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"date": day, "line": line})
+            if source == "inc":
+                added += 1
+    out = sorted(out, key=lambda r: r["date"])
+    return out, added
+
+
+def _lab_row_key(row):
+    try:
+        return json.dumps(row, sort_keys=True, default=str)
+    except Exception:
+        return repr(sorted((str(k), str(v)) for k, v in row.items()))
+
+
+def merge_lab_grades(current, incoming):
+    """Union two scored-only lab grade lists, deduped on the full row. Returns (merged, added)."""
+    seen = set()
+    out = []
+    added = 0
+    for source, rows in (("cur", current), ("inc", incoming)):
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            key = _lab_row_key(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(row))
+            if source == "inc":
+                added += 1
+    return out, added
+
+
+def merge_history_from_backup(current, backup):
+    """Merge history lists from a backup into the current state view.
+
+    Only paper_oos_log, paper_decisions and paper_lab_grades change. Ledger, seed lots, seed
+    cost, cash, cost fingerprint, seed as-of and ticket sequence are copied through unchanged.
+    Decision history is trimmed to the newest DECISION_HISTORY_CAP entries.
+    Returns (new_state, summary).
+    """
+    current = current if isinstance(current, dict) else {}
+    backup = backup if isinstance(backup, dict) else {}
+    oos, oos_stats = merge_oos_logs(current.get("paper_oos_log"), backup.get("paper_oos_log"))
+    decisions, dec_added = merge_decisions(current.get("paper_decisions"), backup.get("paper_decisions"))
+    trimmed = max(0, len(decisions) - DECISION_HISTORY_CAP)
+    decisions = decisions[-DECISION_HISTORY_CAP:]
+    labs, lab_added = merge_lab_grades(current.get("paper_lab_grades"), backup.get("paper_lab_grades"))
+    new_state = dict(current)
+    new_state["paper_oos_log"] = oos
+    new_state["paper_decisions"] = decisions
+    new_state["paper_lab_grades"] = labs
+    graded = [e for e in oos if oos_entry_is_graded(e)]
+    summary = {
+        "oos_added": oos_stats["added"],
+        "oos_upgraded": oos_stats["upgraded"],
+        "oos_conflicts": oos_stats["conflicts"],
+        "oos_total": len(oos),
+        "oos_graded": len(graded),
+        "decisions_added": dec_added,
+        "decisions_total": len(decisions),
+        "decisions_trimmed": trimmed,
+        "lab_added": lab_added,
+        "lab_total": len(labs),
+    }
+    summary["changed"] = bool(
+        oos_stats["added"] or oos_stats["upgraded"] or dec_added or lab_added
+    )
+    return new_state, summary
+
+
+def _missing_nyse_sessions(asofs):
+    """NYSE sessions strictly between the first and last stored asof that have no stored guess."""
+    days = sorted({d for d in (_as_date_str(a) for a in asofs) if d})
+    if len(days) < 2:
+        return []
+    have = set(days)
+    try:
+        cursor = datetime.strptime(days[0], "%Y-%m-%d")
+        end = datetime.strptime(days[-1], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return []
+    missing = []
+    guard = 0
+    cursor = cursor + timedelta(days=1)
+    while cursor < end and guard < 4000:
+        label = cursor.strftime("%Y-%m-%d")
+        if is_nyse_trading_day(cursor) and label not in have:
+            missing.append(label)
+        cursor = cursor + timedelta(days=1)
+        guard += 1
+    return missing
+
+
+def persistence_status(oos_log, decisions):
+    """Display-only summary of how much history the current state holds."""
+    oos = [e for e in (oos_log if isinstance(oos_log, list) else []) if _oos_merge_key(e) is not None]
+    dec = [d for d in (decisions if isinstance(decisions, list) else []) if isinstance(d, dict)]
+    oos_days = sorted(_as_date_str(e.get("asof")) for e in oos)
+    dec_days = sorted(str(d.get("date")) for d in dec if d.get("date"))
+    starts = [d for d in ([oos_days[0]] if oos_days else []) + ([dec_days[0]] if dec_days else []) if d]
+    graded = [e for e in oos if oos_entry_is_graded(e)]
+    hits = sum(1 for e in graded if e.get("hit") == "H")
+    misses = sum(1 for e in graded if e.get("hit") == "M")
+    return {
+        "since": min(starts) if starts else None,
+        "oos_since": oos_days[0] if oos_days else None,
+        "decisions_since": dec_days[0] if dec_days else None,
+        "oos_n": len(oos),
+        "graded_n": len(graded),
+        "pending_n": len(oos) - len(graded),
+        "hits": hits,
+        "misses": misses,
+        "decisions_n": len(dec),
+        "missing_sessions": _missing_nyse_sessions(oos_days),
+    }
 
 
 if not st.session_state.paper_state_loaded:
@@ -2374,7 +2574,7 @@ def build_weekly_report_markdown(
     pin_asof=None,
     lab_rows=None,
     week_records=None,
-    version="v2.35",
+    version="v2.36",
     week_id=None,
 ):
     """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
@@ -2385,7 +2585,7 @@ def build_weekly_report_markdown(
         line = str(decision_line).strip() if decision_line else "—"
         pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
         parts = [
-            "# Weekly report card — {0}".format(version or "v2.35"),
+            "# Weekly report card — {0}".format(version or "v2.36"),
             "",
             "- Date: {0} (America/Los_Angeles)".format(day),
         ]
@@ -2471,7 +2671,7 @@ def record_paper_decision(line):
         hist[-1] = entry
     else:
         hist.append(entry)
-    st.session_state.paper_decisions = hist[-14:]
+    st.session_state.paper_decisions = hist[-DECISION_HISTORY_CAP:]
     save_paper_state()
     return True
 
@@ -3562,7 +3762,7 @@ with tab5:
                     pin_asof=PINNED_SEED_ASOF,
                     lab_rows=_lab_rows,
                     week_records=_week_records,
-                    version="v2.35",
+                    version="v2.36",
                     week_id=_this_week,
                 )
                 st.download_button(
@@ -4092,6 +4292,41 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
         "and can be wiped on restart. Restore never changes the pinned seed and never places tickets. "
         "Simulation only."
     )
+    _merge_notice = st.session_state.pop("paper_merge_notice", None)
+    if _merge_notice:
+        st.success(_merge_notice)
+    st.markdown("**Persistence status — display only**")
+    try:
+        _ps = persistence_status(
+            st.session_state.get("paper_oos_log"),
+            st.session_state.get("paper_decisions"),
+        )
+        st.write(
+            "History since {0}: {1} OOS entries, {2} graded ({3} H / {4} M), {5} pending, "
+            "{6} decision lines.".format(
+                _ps["since"] or "—", _ps["oos_n"], _ps["graded_n"], _ps["hits"], _ps["misses"],
+                _ps["pending_n"], _ps["decisions_n"],
+            )
+        )
+        if _ps["missing_sessions"]:
+            st.caption(
+                "No stored MSFT guess for {0} session(s) between the first and last stored guess: {1}. "
+                "A Space restart can drop history; merge a backup below to add it back.".format(
+                    len(_ps["missing_sessions"]), ", ".join(_ps["missing_sessions"][:12])
+                )
+            )
+        if not _ps["graded_n"]:
+            st.caption(
+                "No graded OOS sessions in the current state. If a backup holds graded sessions, "
+                "merge it below."
+            )
+    except Exception:
+        st.caption("Persistence status could not be built from the current state.")
+    st.caption("After a Space restart, merge your latest backup here. Merging only adds history.")
+    st.caption(
+        "Merge only adds OOS log and decision history. It never changes the pinned seed, "
+        "never creates tickets, and labs stay scored only. Simulation only. Not financial advice."
+    )
     cur = backup_counts(current_backup_snapshot())
     disk_ts = load_backup_saved_at()
     st.write("Last saved on this Space: **{0}**".format(disk_ts or "none yet"))
@@ -4127,7 +4362,7 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
                 st.warning(err)
         else:
             inc = backup_counts(data)
-            st.markdown("**Preview — this will replace the current paper state**")
+            st.markdown("**Preview — replace: this will replace the current paper state**")
             preview_df = pd.DataFrame({
                 "Field": [
                     "Last saved",
@@ -4174,7 +4409,7 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
                 key="paper_backup_confirm",
             )
             do_restore = st.button(
-                "Confirm restore",
+                "Confirm restore (replace)",
                 type="primary",
                 disabled=(not confirm_restore),
                 key="paper_backup_restore_btn",
@@ -4195,9 +4430,65 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
                 )
                 st.rerun()
 
+            st.markdown("---")
+            st.markdown("**Merge history from this backup (adds only)**")
+            _cur_view = {
+                "paper_oos_log": list(st.session_state.get("paper_oos_log") or []),
+                "paper_decisions": list(st.session_state.get("paper_decisions") or []),
+                "paper_lab_grades": list(st.session_state.get("paper_lab_grades") or []),
+            }
+            _merged_view, _msum = merge_history_from_backup(_cur_view, data)
+            st.write(
+                "Merge preview: adds {0} OOS entries and upgrades {1} pending to graded "
+                "(after merge: {2} OOS entries, {3} graded); adds {4} decision lines "
+                "(after merge: {5}); adds {6} lab grade rows (after merge: {7}).".format(
+                    _msum["oos_added"], _msum["oos_upgraded"], _msum["oos_total"], _msum["oos_graded"],
+                    _msum["decisions_added"], _msum["decisions_total"],
+                    _msum["lab_added"], _msum["lab_total"],
+                )
+            )
+            if _msum["oos_conflicts"]:
+                st.caption(
+                    "{0} OOS entries share a date with a different guess. The current guess is kept.".format(
+                        _msum["oos_conflicts"]
+                    )
+                )
+            if _msum["decisions_trimmed"]:
+                st.caption(
+                    "{0} oldest decision lines would be trimmed to keep the newest {1}.".format(
+                        _msum["decisions_trimmed"], DECISION_HISTORY_CAP
+                    )
+                )
+            if not _msum["changed"]:
+                st.caption("Nothing new to merge from this backup.")
+            confirm_merge = st.checkbox(
+                "I understand merge only adds OOS log, decision history, and lab grades. "
+                "It does not replace anything and does not change the pin, cash, or costs.",
+                key="paper_backup_merge_confirm",
+            )
+            do_merge = st.button(
+                "Merge history from backup",
+                disabled=(not confirm_merge or not _msum["changed"]),
+                key="paper_backup_merge_btn",
+            )
+            if do_merge and confirm_merge and _msum["changed"]:
+                st.session_state.paper_oos_log = _merged_view["paper_oos_log"]
+                st.session_state.paper_decisions = _merged_view["paper_decisions"]
+                st.session_state.paper_lab_grades = _merged_view["paper_lab_grades"]
+                save_paper_state()
+                st.session_state.paper_merge_notice = (
+                    "Merged history from backup: +{0} OOS entries, {1} upgraded to graded, "
+                    "+{2} decision lines, +{3} lab grade rows. Pin, cash, and costs unchanged. "
+                    "No tickets were created. Simulation only.".format(
+                        _msum["oos_added"], _msum["oos_upgraded"],
+                        _msum["decisions_added"], _msum["lab_added"],
+                    )
+                )
+                st.rerun()
+
 with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Source: `{st.session_state.data_source}`")
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.35 • consistency checks • simulation only")
+st.caption("v2.36 • history merge • simulation only")

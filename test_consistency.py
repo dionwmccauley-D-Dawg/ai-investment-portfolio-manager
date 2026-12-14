@@ -269,7 +269,7 @@ class TableAndGuardrailTests(unittest.TestCase):
     def test_schema_caption_and_panel(self):
         src = APP_PATH.read_text(encoding="utf-8")
         self.assertIn('"version": 6', src)
-        self.assertIn('st.caption("v2.35 • consistency checks • simulation only")', src)
+        self.assertIn('st.caption("v2.36 • history merge • simulation only")', src)
         self.assertIn("Consistency checks — display only", src)
         self.assertIn("Book from pinned cost", src)
         self.assertIn("Self-checks of the app's own numbers", src)
