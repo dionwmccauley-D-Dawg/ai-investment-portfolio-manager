@@ -16,8 +16,8 @@ import time
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="AI Portfolio Manager v2.36", layout="wide", page_icon="🤖")
-st.title("🤖 AI Investment Portfolio Manager v2.36")
+st.set_page_config(page_title="AI Portfolio Manager v2.37", layout="wide", page_icon="🤖")
+st.title("🤖 AI Investment Portfolio Manager v2.37")
 st.markdown("""
 **Educational simulation only — not financial advice.**  
 This app does **not** place trades. Past performance does not guarantee future results.  
@@ -603,6 +603,97 @@ def persistence_status(oos_log, decisions):
         "misses": misses,
         "decisions_n": len(dec),
         "missing_sessions": _missing_nyse_sessions(oos_days),
+    }
+
+
+# v2.37: backup clarity. Display-only helpers for download names and merge guidance.
+# Never change merge, restore, or save semantics.
+BACKUP_FILENAME_TZ_LABEL = "Pacific time (America/Los_Angeles)"
+DIRECT_SPACE_URL = "https://dion-portfolio-v3-portfolio-manager-v1.hf.space"
+SELF_UPLOAD_WARNING = (
+    "This uploaded file looks like the current state uploaded back into itself. "
+    "Use the latest full-history backup instead."
+)
+
+
+def oos_log_entry_count(data):
+    """Number of MSFT OOS log entries in a paper-state dict. Display-only."""
+    data = data if isinstance(data, dict) else {}
+    oos = data.get("paper_oos_log") or []
+    return len(oos) if isinstance(oos, list) else 0
+
+
+def paper_state_backup_filename(oos_n=0, when=None):
+    """Distinct download name: date, HHMM, and OOS count. Pass Pacific `when` from the UI.
+
+    Example: paper_state_backup_2026-12-21_0817_oos6.json
+    """
+    try:
+        n = int(oos_n)
+    except (TypeError, ValueError):
+        n = 0
+    if n < 0:
+        n = 0
+    stamp = when if when is not None else datetime.now()
+    try:
+        day = stamp.strftime("%Y-%m-%d")
+        hm = stamp.strftime("%H%M")
+    except Exception:
+        day = "unknown"
+        hm = "0000"
+    return "paper_state_backup_{0}_{1}_oos{2}.json".format(day, hm, n)
+
+
+def _backup_saved_at_text(data):
+    data = data if isinstance(data, dict) else {}
+    ts = str(data.get("saved_at") or "").strip()
+    if not ts or ts == "—":
+        return ""
+    return ts
+
+
+def _backup_history_lists(data):
+    data = data if isinstance(data, dict) else {}
+    oos = data.get("paper_oos_log") if isinstance(data.get("paper_oos_log"), list) else []
+    decisions = data.get("paper_decisions") if isinstance(data.get("paper_decisions"), list) else []
+    labs = data.get("paper_lab_grades") if isinstance(data.get("paper_lab_grades"), list) else []
+    return list(oos), list(decisions), list(labs)
+
+
+def backup_saved_at_matches(current, backup):
+    """True when both sides have the same non-empty saved_at stamp."""
+    left = _backup_saved_at_text(current)
+    right = _backup_saved_at_text(backup)
+    return bool(left and right and left == right)
+
+
+def backup_history_matches(current, backup):
+    """True when OOS log, decision history, and lab grades are the same lists."""
+    return _backup_history_lists(current) == _backup_history_lists(backup)
+
+
+def uploaded_backup_looks_like_self(current, backup, merge_summary=None):
+    """True when the upload looks like the current state written back into itself."""
+    if backup_saved_at_matches(current, backup):
+        return True
+    changed = bool((merge_summary or {}).get("changed"))
+    return backup_history_matches(current, backup) and not changed
+
+
+def merge_guidance(current, backup, merge_summary=None):
+    """Plain merge guidance for the backup expander. Display-only."""
+    adds = bool((merge_summary or {}).get("changed"))
+    self_upload = uploaded_backup_looks_like_self(current, backup, merge_summary)
+    if adds:
+        adds_text = "This uploaded backup adds history."
+    else:
+        adds_text = "This uploaded backup does not add anything."
+    warning = SELF_UPLOAD_WARNING if self_upload else None
+    return {
+        "adds": adds,
+        "adds_text": adds_text,
+        "self_upload": self_upload,
+        "warning": warning,
     }
 
 
@@ -2574,7 +2665,7 @@ def build_weekly_report_markdown(
     pin_asof=None,
     lab_rows=None,
     week_records=None,
-    version="v2.36",
+    version="v2.37",
     week_id=None,
 ):
     """Clean Markdown for the current week. Always includes the disclaimer. Never raises."""
@@ -2585,7 +2676,7 @@ def build_weekly_report_markdown(
         line = str(decision_line).strip() if decision_line else "—"
         pin = format_pin_held(pin_lots, cash=pin_cash, asof=pin_asof)
         parts = [
-            "# Weekly report card — {0}".format(version or "v2.36"),
+            "# Weekly report card — {0}".format(version or "v2.37"),
             "",
             "- Date: {0} (America/Los_Angeles)".format(day),
         ]
@@ -3762,7 +3853,7 @@ with tab5:
                     pin_asof=PINNED_SEED_ASOF,
                     lab_rows=_lab_rows,
                     week_records=_week_records,
-                    version="v2.36",
+                    version="v2.37",
                     week_id=_this_week,
                 )
                 st.download_button(
@@ -4327,6 +4418,10 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
         "Merge only adds OOS log and decision history. It never changes the pinned seed, "
         "never creates tickets, and labs stay scored only. Simulation only. Not financial advice."
     )
+    st.caption(
+        "Uploads should be done on the direct link {0}, because uploads inside the "
+        "huggingface.co page can fail with a 403 in Safari.".format(DIRECT_SPACE_URL)
+    )
     cur = backup_counts(current_backup_snapshot())
     disk_ts = load_backup_saved_at()
     st.write("Last saved on this Space: **{0}**".format(disk_ts or "none yet"))
@@ -4337,12 +4432,17 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
             cur["oos_n"], cur["oos_graded_n"], cur["lots_txt"],
         )
     )
+    _backup_blob = paper_state_blob()
     downloaded = st.download_button(
         "Download paper_state backup (JSON)",
-        data=json.dumps(paper_state_blob(), default=list, indent=2).encode("utf-8"),
-        file_name="paper_state_backup_{0}.json".format(datetime.now().strftime("%Y-%m-%d")),
+        data=json.dumps(_backup_blob, default=list, indent=2).encode("utf-8"),
+        file_name=paper_state_backup_filename(oos_log_entry_count(_backup_blob), pacific_now()),
         mime="application/json",
         key="paper_backup_download",
+    )
+    st.caption(
+        "Download names include {0} and the MSFT OOS log count, "
+        "for example paper_state_backup_2026-12-21_0817_oos6.json.".format(BACKUP_FILENAME_TZ_LABEL)
     )
     if downloaded:
         st.session_state.backup_downloaded_this_session = True
@@ -4438,6 +4538,10 @@ with st.expander("Paper state backup — download after Refresh", expanded=False
                 "paper_lab_grades": list(st.session_state.get("paper_lab_grades") or []),
             }
             _merged_view, _msum = merge_history_from_backup(_cur_view, data)
+            _guide = merge_guidance(current_backup_snapshot(), data, _msum)
+            st.write(_guide["adds_text"])
+            if _guide["warning"]:
+                st.warning(_guide["warning"])
             st.write(
                 "Merge preview: adds {0} OOS entries and upgrades {1} pending to graded "
                 "(after merge: {2} OOS entries, {3} graded); adds {4} decision lines "
@@ -4491,4 +4595,4 @@ with st.expander("📊 Data & Model Info", expanded=False):
     st.write(f"• Optimizer: `{opt_method}`")
     st.caption("Educational tool only. Not financial advice.")
 
-st.caption("v2.36 • history merge • simulation only")
+st.caption("v2.37 • backup clarity • simulation only")

@@ -286,7 +286,7 @@ class SourceTests(unittest.TestCase):
         raw = APP_PATH.read_bytes()
         self.assertFalse(raw.endswith(b"\n"))
         src = raw.decode("utf-8")
-        self.assertIn('st.caption("v2.36 • history merge • simulation only")', src)
+        self.assertIn('st.caption("v2.37 • backup clarity • simulation only")', src)
         self.assertIn('"version": 6', src)
         self.assertIn('PINNED_SEED_LOTS = {"AAPL": 21, "MSFT": 15, "JPM": 21, "V": 20, "KO": 83, "BND": 194}', src)
         self.assertIn("hist[-DECISION_HISTORY_CAP:]", src)
